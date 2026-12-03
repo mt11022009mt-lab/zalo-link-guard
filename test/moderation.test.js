@@ -1,10 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ModerationState } from "../src/moderation-state.js";
-import { createModeration, parseManualKickTarget } from "../src/moderation.js";
+import { DEFAULT_RENDER_URL, ModerationState } from "../src/moderation-state.js";
+import {
+  createModeration,
+  extractVideoDetailsFromMessage,
+  getCommandText,
+  parseManualKickTarget,
+} from "../src/moderation.js";
 import { checkMessage } from "../src/policy.js";
 import { AIService } from "../src/ai-service.js";
 
@@ -18,11 +23,13 @@ const logger = { info() {}, error() {} };
 
 function fixture(t, overrides = {}) {
   const directory = mkdtempSync(join(tmpdir(), "zalo-link-guard-"));
+  const assetsDir = join(directory, "assets");
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const state = new ModerationState(join(directory, "state.json"), {
     now: () => 1_000_000_000, windowHours: overrides.violationWindowHours ?? 24,
   });
   const sent = [];
+  const sentVideos = [];
   const kicked = [];
   const groupSettingsUpdated = [];
   const api = {
@@ -37,11 +44,19 @@ function fixture(t, overrides = {}) {
       },
     }),
     sendMessage: async (text, id, type) => { sent.push({ text, id, type }); },
+    sendVideo: async (payload, id, type) => { sentVideos.push({ payload, id, type }); },
     removeUserFromGroup: async (id, groupId) => { kicked.push({ id, groupId }); return { errorMembers: [] }; },
     updateGroupSettings: async (settings, groupId) => { groupSettingsUpdated.push({ settings, groupId }); return ""; },
   };
-  const moderation = createModeration({ api, config: { ...config, ...overrides }, state, aiService: overrides.aiService, log: logger });
-  return { api, state, sent, kicked, groupSettingsUpdated, moderation };
+  const moderation = createModeration({
+    api,
+    config: { ...config, ...overrides },
+    state,
+    aiService: overrides.aiService,
+    assetsDir,
+    log: logger,
+  });
+  return { api, state, sent, sentVideos, kicked, groupSettingsUpdated, moderation, assetsDir, directory };
 }
 
 const linkMessage = (id) => ({
@@ -358,65 +373,22 @@ test("/tatbot and /batbot toggle group moderation status", async (t) => {
   assert.match(sent.at(-1).text, /ĐANG BẬT/);
 });
 
-test("/chiqtv and /khoachat toggle admin-only mode and lock/unlock group chat", async (t) => {
+test("config.adminOnly restricts AI in group to admins and operators", async (t) => {
   const aiService = new AIService({ apiKey: "test-key" });
   aiService.ask = async (prompt) => `AI: ${prompt}`;
-  const { state, sent, groupSettingsUpdated, moderation } = fixture(t, { aiService });
+  const { sent, moderation } = fixture(t, { aiService, adminOnly: true });
 
-  // 1. Ordinary member cannot toggle /chiqtv
-  await moderation.handleCommand(approval("/chiqtv", MEMBER));
-  assert.equal(state.isAdminOnly(GROUP), false);
-  assert.match(sent.at(-1).text, /Chỉ Trưởng nhóm\/Phó nhóm/);
-
-  // 2. Admin enables /chiqtv on -> locks group chat on Zalo and enables admin-only
-  await moderation.handleCommand(approval("/chiqtv on", ADMIN));
-  assert.equal(state.isAdminOnly(GROUP), true);
-  assert.equal(groupSettingsUpdated.at(-1).settings.lockSendMsg, true);
-  assert.match(sent.at(-1).text, /ĐÃ KHÓA CHAT NHÓM THÀNH CÔNG/);
-
-  // 3. Status shows admin-only is ON
-  await moderation.handleCommand(approval("/status", ADMIN));
-  assert.match(sent.at(-1).text, /Chế độ chỉ QTV: 🔒 BẬT/);
-
-  // 4. Ordinary member tries /ai in admin-only group -> blocked with notice
   await moderation.handleCommand(approval("/ai test câu hỏi", MEMBER));
   assert.match(sent.at(-1).text, /CHỈ QUẢN TRỊ VIÊN mới được trò chuyện/);
 
-  // 5. Ordinary member tries tagging @Bot in admin-only group -> blocked with notice
   await moderation.handleCommand({
     type: 1, isSelf: false, threadId: GROUP,
     data: { uidFrom: MEMBER, content: "@Bot alo", mentions: [{ uid: BOT, pos: 0, len: 4, type: 0 }] },
   });
   assert.match(sent.at(-1).text, /CHỈ QUẢN TRỊ VIÊN mới được trò chuyện/);
 
-  // 6. Admin asks /ai in admin-only group -> answered normally
   await moderation.handleCommand(approval("/ai câu hỏi từ admin", ADMIN));
   assert.equal(sent.at(-1).text, "AI: câu hỏi từ admin");
-
-  // 7. Admin unlocks chat via /mochat
-  await moderation.handleCommand(approval("/mochat", ADMIN));
-  assert.equal(state.isAdminOnly(GROUP), false);
-  assert.equal(groupSettingsUpdated.at(-1).settings.lockSendMsg, false);
-  assert.match(sent.at(-1).text, /ĐÃ MỞ CHAT NHÓM THÀNH CÔNG/);
-
-  // 8. Ordinary member can now ask /ai
-  await moderation.handleCommand(approval("/ai thành viên hỏi lại", MEMBER));
-  assert.equal(sent.at(-1).text, "AI: thành viên hỏi lại");
-
-  // 9. Admin locks chat via /khoachat
-  await moderation.handleCommand(approval("/khoachat", ADMIN));
-  assert.equal(state.isAdminOnly(GROUP), true);
-  assert.equal(groupSettingsUpdated.at(-1).settings.lockSendMsg, true);
-  assert.match(sent.at(-1).text, /ĐÃ KHÓA CHAT NHÓM THÀNH CÔNG/);
-
-  // 10. Self-sent command (owner testing from bot account on Zalo Desktop)
-  await moderation.handleCommand({
-    type: 1, isSelf: true, threadId: GROUP,
-    data: { uidFrom: BOT, content: "/mochat" },
-  });
-  assert.equal(state.isAdminOnly(GROUP), false);
-  assert.equal(groupSettingsUpdated.at(-1).settings.lockSendMsg, false);
-  assert.match(sent.at(-1).text, /ĐÃ MỞ CHAT NHÓM THÀNH CÔNG/);
 });
 
 test("/ai command provides syntax guide and config guidance", async (t) => {
@@ -510,72 +482,192 @@ test("direct message (DM) to bot only calls AI for authorized users", async (t) 
   assert.equal(sent.at(-1).text, "DM AI: Xin chào bot");
 });
 
-test("/khoaqtv and user whitelist (/themuser, /xoauser, /dsuser) blocks non-whitelisted admins", async (t) => {
-  const aiService = new AIService({ apiKey: "test-key" });
-  aiService.ask = async (prompt) => `AI: ${prompt}`;
-  const OTHER_ADMIN_BOT = "999888";
-  const { state, sent, moderation } = fixture(t, {
-    aiService,
+test("getCommandText handles isSelf safely for slash commands, locket gold, and object captions", () => {
+  // Plain prose with isSelf=true must be ignored to avoid self-loops
+  assert.equal(getCommandText({ isSelf: true, data: { content: "Xin chào mọi người" } }), "");
+  assert.equal(getCommandText({ isSelf: true, data: { content: "locket gold" } }), "locket gold");
+  assert.equal(getCommandText({ isSelf: true, data: { content: "locketgold" } }), "locketgold");
+  assert.equal(getCommandText({ isSelf: true, data: { content: "/upvideo" } }), "/upvideo");
+  assert.equal(
+    getCommandText({ isSelf: true, data: { content: { description: "/upvideo", href: "https://cdn.example/v.mp4" } } }),
+    "/upvideo",
+  );
+  assert.equal(
+    getCommandText({ isSelf: true, data: { content: JSON.stringify({ caption: "locket gold" }) } }),
+    "locket gold",
+  );
+});
+
+test("extractVideoDetailsFromMessage scans message.data and quote.attach skipping thumbnails", () => {
+  const details = extractVideoDetailsFromMessage({
+    data: {
+      content: "/upvideo",
+      quote: {
+        attach: JSON.stringify({
+          thumbUrl: "https://cdn.example/thumb.jpg",
+          href: "https://cdn.example/preview.png",
+          hdUrl: "https://cdn.example/video-hd.mp4",
+          duration: 42,
+          width: 720,
+          height: 1280,
+        }),
+      },
+    },
+  });
+  assert.deepEqual(details, {
+    videoUrl: "https://cdn.example/video-hd.mp4",
+    thumbnailUrl: "https://cdn.example/thumb.jpg",
+    duration: 42,
+    width: 720,
+    height: 1280,
+  });
+});
+
+test("locket gold triggers send video file and fall back to sendVideo or URL", async (t) => {
+  const { api, state, sent, sentVideos, moderation, directory } = fixture(t, {
     trustedUserIds: [OWNER],
   });
 
-  // 1. Non-operator (ordinary member or regular admin) cannot run /khoaqtv or /themuser
-  await moderation.handleCommand(approval("/khoaqtv on", ADMIN));
-  assert.match(sent.at(-1).text, /Chỉ Chủ sở hữu bot/);
-
-  await moderation.handleCommand(approval("/themuser 999888", ADMIN));
-  assert.match(sent.at(-1).text, /Chỉ Chủ sở hữu bot/);
-
-  await moderation.handleCommand(approval("/dsuser", ADMIN));
-  assert.match(sent.at(-1).text, /Chỉ Chủ sở hữu bot/);
-
-  // 2. Owner enables /khoaqtv on
-  await moderation.handleCommand(approval("/khoaqtv on", OWNER));
-  assert.equal(state.isStrictAdminOnly(GROUP), true);
-  assert.match(sent.at(-1).text, /ĐÃ BẬT KHÓA QUYỀN QTV TUYỆT ĐỐI/);
-
-  // 3. Regular group admin (or other bot admin) tries /ai or tagging @Bot -> BLOCKED even though they are Zalo admin!
-  await moderation.handleCommand(approval("/ai bot khác hỏi", ADMIN));
-  assert.match(sent.at(-1).text, /KHÓA QUYỀN QTV TUYỆT ĐỐI/);
+  // 1. When local video file exists and mode is "file", sends attachment
+  const localVideo = join(directory, "sample.mp4");
+  writeFileSync(localVideo, "fake-mp4-bytes");
+  state.setVideoPath(localVideo);
 
   await moderation.handleCommand({
     type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: OTHER_ADMIN_BOT, content: "@Bot alo", mentions: [{ uid: BOT, pos: 0, len: 4, type: 0 }] },
+    data: { uidFrom: MEMBER, content: "locket gold" },
   });
-  assert.match(sent.at(-1).text, /KHÓA QUYỀN QTV TUYỆT ĐỐI/);
+  assert.equal(sent.at(-1).text.attachments[0], localVideo);
 
-  // 4. Owner lists users -> empty
-  await moderation.handleCommand(approval("/dsuser", OWNER));
-  assert.match(sent.at(-1).text, /chưa có tài khoản nào được thêm/);
+  // 2. Also works with /locketgold, /locket, and isSelf=true
+  await moderation.handleCommand({
+    type: 0, isSelf: true, threadId: OWNER,
+    data: { uidFrom: BOT, content: "/locket" },
+  });
+  assert.equal(sent.at(-1).text.attachments[0], localVideo);
 
-  // 5. Owner whitelists OTHER_ADMIN_BOT via /themuser
-  await moderation.handleCommand(approval(`/themuser ${OTHER_ADMIN_BOT}`, OWNER));
-  assert.match(sent.at(-1).text, /ĐÃ CẤP QUYỀN THÀNH CÔNG/);
-  assert.equal(state.isUserAllowed(OTHER_ADMIN_BOT), true);
+  // 3. Fallback to api.sendVideo when attachment send fails and meta.source === "zalo" with valid videoUrl
+  state.setVideoMeta({
+    source: "zalo",
+    size: 0,
+    updatedAt: 123,
+    videoUrl: "https://cdn.example/guide.mp4",
+    thumbnailUrl: "https://cdn.example/thumb.jpg",
+    duration: 15,
+    width: 720,
+    height: 1280,
+  });
+  const origSendMessage = api.sendMessage;
+  api.sendMessage = async (payload, id, type) => {
+    if (typeof payload === "object" && payload.attachments) {
+      throw new Error("attachment upload failed");
+    }
+    return origSendMessage(payload, id, type);
+  };
 
-  // 6. Whitelisted user can now call AI in strict mode!
   await moderation.handleCommand({
     type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: OTHER_ADMIN_BOT, content: "@Bot alo tôi là bot bạn", mentions: [{ uid: BOT, pos: 0, len: 4, type: 0 }] },
+    data: { uidFrom: MEMBER, content: "/locketgold" },
   });
-  assert.equal(sent.at(-1).text, "AI: alo tôi là bot bạn");
+  assert.equal(sentVideos.at(-1).payload.videoUrl, "https://cdn.example/guide.mp4");
+  assert.equal(sentVideos.at(-1).payload.thumbnailUrl, "https://cdn.example/thumb.jpg");
 
-  // 7. Owner removes user via /xoauser
-  await moderation.handleCommand(approval(`/xoauser ${OTHER_ADMIN_BOT}`, OWNER));
-  assert.match(sent.at(-1).text, /ĐÃ THU HỒI QUYỀN/);
-  assert.equal(state.isUserAllowed(OTHER_ADMIN_BOT), false);
-
-  // 8. Now blocked again
+  // 4. Final fallback to text URL when sendVideo also fails
+  api.sendVideo = async () => { throw new Error("sendVideo unsupported"); };
+  state.setVideoMode("url");
+  state.setVideoUrl("https://cdn.example/fallback-link");
   await moderation.handleCommand({
     type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: OTHER_ADMIN_BOT, content: "@Bot alo lại nè", mentions: [{ uid: BOT, pos: 0, len: 4, type: 0 }] },
+    data: { uidFrom: MEMBER, content: "locketgold" },
   });
-  assert.match(sent.at(-1).text, /KHÓA QUYỀN QTV TUYỆT ĐỐI/);
+  assert.match(sent.at(-1).text, /https:\/\/cdn\.example\/fallback-link/);
+});
 
-  // 9. Owner unlocks strict mode via /khoaqtv off
-  await moderation.handleCommand(approval("/khoaqtv off", OWNER));
-  assert.equal(state.isStrictAdminOnly(GROUP), false);
-  assert.match(sent.at(-1).text, /ĐÃ TẮT KHÓA QUYỀN QTV TUYỆT ĐỐI/);
+test("/upvideo and /upload flows: auth, attachment/quote download, HTML fallback, and default reset", async (t) => {
+  const { state, sent, moderation, assetsDir } = fixture(t, {
+    trustedUserIds: [OWNER],
+  });
+
+  // 1. Non-operator blocked
+  await moderation.handleCommand(approval("/upload", MEMBER));
+  assert.match(sent.at(-1).text, /Chỉ Chủ sở hữu bot/);
+  await moderation.handleCommand(approval("/upvideo", MEMBER));
+  assert.match(sent.at(-1).text, /Chỉ Chủ sở hữu bot/);
+
+  // 2. /upload returns public upload URL
+  await moderation.handleCommand(approval("/upload", OWNER));
+  assert.match(sent.at(-1).text, new RegExp(`${DEFAULT_RENDER_URL.replace(/\./g, "\\.")}/upload`));
+
+  // 3. /upvideo without args shows status & guide
+  await moderation.handleCommand(approval("/upvideo", OWNER));
+  assert.match(sent.at(-1).text, /CÁCH CẬP NHẬT VIDEO HƯỚNG DẪN LOCKET GOLD/);
+  assert.match(sent.at(-1).text, /\/upload/);
+
+  // 4. /upvideo via quote.attach with isSelf=true downloads mp4 into isolated assetsDir
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => "video/mp4" },
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from("VALID_MP4_DATA"));
+        controller.close();
+      },
+    }),
+  });
+
+  await moderation.handleCommand({
+    type: 1,
+    isSelf: true,
+    threadId: GROUP,
+    data: {
+      uidFrom: BOT,
+      content: { description: "/upvideo" },
+      quote: {
+        attach: JSON.stringify({
+          thumbUrl: "https://cdn.example/thumb.jpg",
+          videoUrl: "https://cdn.example/new-guide.mp4",
+          duration: 30,
+        }),
+      },
+    },
+  });
+
+  const expectedVideoPath = join(assetsDir, "locket-video.mp4");
+  assert.equal(existsSync(expectedVideoPath), true);
+  assert.equal(readFileSync(expectedVideoPath, "utf8"), "VALID_MP4_DATA");
+  assert.equal(state.getVideoMode(), "file");
+  assert.equal(state.getVideoPath(assetsDir), expectedVideoPath);
+  assert.match(sent.at(-1).text, /ĐÃ TẢI VÀ CẬP NHẬT VIDEO MỚI THÀNH CÔNG/);
+
+  // 5. /upvideo with HTML URL fails download, preserves existing file, switches to url mode
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => "text/html; charset=utf-8" },
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from("<!DOCTYPE html><html></html>"));
+        controller.close();
+      },
+    }),
+  });
+
+  await moderation.handleCommand(approval("/upvideo https://youtube.com/watch?v=123", OWNER));
+  assert.equal(readFileSync(expectedVideoPath, "utf8"), "VALID_MP4_DATA"); // Not overwritten!
+  assert.equal(state.getVideoMode(), "url");
+  assert.equal(state.getVideoUrl(), "https://youtube.com/watch?v=123");
+  assert.match(sent.at(-1).text, /Bot đã chuyển sang lưu làm link video xem online/);
+
+  // 6. /upvideo default resets video state
+  await moderation.handleCommand(approval("/upvideo default", OWNER));
+  assert.equal(state.getVideoMode(), "file");
+  assert.equal(state.getVideoUrl(), `${DEFAULT_RENDER_URL}/download/video`);
+  assert.equal(state.getVideoMeta(), null);
+  assert.match(sent.at(-1).text, /ĐÃ ĐẶT LẠI VIDEO VỀ MẶC ĐỊNH/);
 });
 
 test("inactive stranger group is completely ignored until owner activates it via /batbot", async (t) => {
@@ -623,200 +715,82 @@ test("inactive stranger group is completely ignored until owner activates it via
   assert.equal(sent.at(-1).text, "AI: chào bạn");
 });
 
-test("/mute, /unmute, and /dsmute command flows with authorization and validation", async (t) => {
-  const { state, sent, moderation } = fixture(t, {
-    trustedUserIds: [OWNER],
-  });
+test("/upvideo rejects invalid non-URL argument without overwriting video state", async (t) => {
+  const { state, sent, moderation } = fixture(t, { trustedUserIds: [OWNER] });
+  state.setVideoMode("url");
+  state.setVideoUrl("https://cdn.example/keep-me.mp4");
 
-  // 1. Ordinary member cannot run /mute
-  await moderation.handleCommand({
-    type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: MEMBER, content: "/mute @Admin 10m", mentions: [{ uid: ADMIN, pos: 6, len: 6, type: 0 }] },
-  });
-  assert.match(sent.at(-1).text, /Chỉ Quản trị viên nhóm mới có quyền/);
-  assert.equal(state.isMemberMuted(GROUP, ADMIN), false);
-
-  // 2. Admin cannot mute bot itself
-  await moderation.handleCommand({
-    type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: ADMIN, content: "/mute @Bot 10m", mentions: [{ uid: BOT, pos: 6, len: 4, type: 0 }] },
-  });
-  assert.match(sent.at(-1).text, /Không thể cấm chat tài khoản bot/);
-
-  // 3. Admin cannot mute another admin / owner
-  await moderation.handleCommand({
-    type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: ADMIN, content: "/mute @Owner 10m", mentions: [{ uid: OWNER, pos: 6, len: 6, type: 0 }] },
-  });
-  assert.match(sent.at(-1).text, /Không thể cấm chat Chủ sở hữu bot/);
-
-  // 4. Admin mutes ordinary member with custom duration (15m)
-  await moderation.handleCommand({
-    type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: ADMIN, content: "/mute @Member 15m", mentions: [{ uid: MEMBER, pos: 6, len: 7, type: 0 }] },
-  });
-  assert.match(sent.at(-1).text, /ĐÃ CẤM CHAT \(MUTE\) THÀNH CÔNG/);
-  assert.match(sent.at(-1).text, /15 phút/);
-  assert.equal(state.isMemberMuted(GROUP, MEMBER), true);
-
-  // 5. Admin views muted list via /dsmute
-  await moderation.handleCommand(approval("/dsmute", ADMIN));
-  assert.match(sent.at(-1).text, /DANH SÁCH THÀNH VIÊN ĐANG BỊ CẤM CHAT/);
-  assert.match(sent.at(-1).text, new RegExp(MEMBER));
-
-  // 6. Admin unmutes member via /unmute
-  await moderation.handleCommand({
-    type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: ADMIN, content: "/unmute @Member", mentions: [{ uid: MEMBER, pos: 8, len: 7, type: 0 }] },
-  });
-  assert.match(sent.at(-1).text, /ĐÃ MỞ CHAT \(UNMUTE\) THÀNH CÔNG/);
-  assert.equal(state.isMemberMuted(GROUP, MEMBER), false);
-
-  // 7. /dsmute is now empty
-  await moderation.handleCommand(approval("/dsmute", ADMIN));
-  assert.match(sent.at(-1).text, /không có thành viên nào đang bị cấm chat/);
-
-  // 8. In strict mode (/khoaqtv on), regular admin cannot mute unless whitelisted
-  await moderation.handleCommand(approval("/khoaqtv on", OWNER));
-  assert.equal(state.isStrictAdminOnly(GROUP), true);
-
-  await moderation.handleCommand({
-    type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: ADMIN, content: "/mute @Member 10m", mentions: [{ uid: MEMBER, pos: 6, len: 7, type: 0 }] },
-  });
-  assert.match(sent.at(-1).text, /KHÓA QUYỀN QTV TUYỆT ĐỐI/);
-  assert.equal(state.isMemberMuted(GROUP, MEMBER), false);
-
-  // Owner can still mute in strict mode
-  await moderation.handleCommand({
-    type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: OWNER, content: "/mute @Member 30m", mentions: [{ uid: MEMBER, pos: 6, len: 7, type: 0 }] },
-  });
-  assert.match(sent.at(-1).text, /ĐÃ CẤM CHAT \(MUTE\) THÀNH CÔNG/);
-  assert.equal(state.isMemberMuted(GROUP, MEMBER), true);
+  await moderation.handleCommand(approval("/upvideo abc", OWNER));
+  assert.match(sent.at(-1).text, /Link video không hợp lệ/);
+  assert.equal(state.getVideoMode(), "url");
+  assert.equal(state.getVideoUrl(), "https://cdn.example/keep-me.mp4");
 });
 
-test("locket gold workflow: customer registration, admin approval, rejection, and custom guide", async (t) => {
-  const CUSTOMER = "888888";
-  const { state, sent, moderation, api } = fixture(t, {
-    trustedUserIds: [OWNER],
+test("sendLocketVideo with videoMode=url and source=url never calls api.sendVideo", async (t) => {
+  const { state, sent, sentVideos, moderation } = fixture(t, { trustedUserIds: [OWNER] });
+  state.setVideoMode("url");
+  state.setVideoUrl("https://youtube.com/watch?v=dQw4w9WgXcQ");
+  state.setVideoMeta({
+    source: "url",
+    size: 0,
+    updatedAt: 456,
+    videoUrl: "https://youtube.com/watch?v=dQw4w9WgXcQ",
   });
 
-  // 1. Customer sends 'locketgold' without slash in group
   await moderation.handleCommand({
     type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: CUSTOMER, dName: "Khách VIP", content: "locketgold" },
+    data: { uidFrom: MEMBER, content: "locket gold" },
   });
-  assert.match(sent.at(-1).text, /Mã UID Zalo của bạn là: 888888/);
-  assert.match(sent.at(-1).text, /gửi cho Shop\/Admin để được duyệt đơn/);
-  const order = state.getLocketOrder(CUSTOMER);
-  assert.ok(order);
-  assert.equal(order.status, "pending");
+  assert.equal(sentVideos.length, 0);
+  assert.match(sent.at(-1).text, /https:\/\/youtube\.com\/watch\?v=dQw4w9WgXcQ/);
+});
 
-  // 2. Customer sends '/locket' in private DM (ThreadType.User / 0)
-  const CUSTOMER_2 = "777777";
-  await moderation.handleCommand({
-    type: 0, isSelf: false, threadId: CUSTOMER_2,
-    data: { uidFrom: CUSTOMER_2, dName: "Khách DM", content: "/locket" },
+test("extractVideoDetailsFromMessage supports object params and nested content.params", () => {
+  const detailsFromObjParams = extractVideoDetailsFromMessage({
+    data: {
+      content: "/upvideo",
+      params: {
+        videoUrl: "https://cdn.example/from-object-params.mp4",
+        thumbUrl: "https://cdn.example/thumb-obj.jpg",
+        duration: 18,
+      },
+    },
   });
-  assert.match(sent.at(-1).text, /Mã UID Zalo của bạn là: 777777/);
-  assert.equal(state.getLocketOrder(CUSTOMER_2).status, "pending");
-
-  // 3. Ordinary member cannot run /dslocket or /duyetlocket
-  await moderation.handleCommand(approval("/dslocket", MEMBER));
-  assert.match(sent.at(-1).text, /Chỉ Chủ sở hữu bot mới có quyền/);
-
-  await moderation.handleCommand(approval(`/duyetlocket ${CUSTOMER}`, MEMBER));
-  assert.match(sent.at(-1).text, /Chỉ Chủ sở hữu bot mới có quyền/);
-
-  // 4. Owner lists pending orders via /dslocket
-  await moderation.handleCommand(approval("/dslocket", OWNER));
-  assert.match(sent.at(-1).text, /DANH SÁCH ĐƠN LOCKET GOLD ĐANG CHỜ DUYỆT \(2\)/);
-  assert.match(sent.at(-1).text, new RegExp(CUSTOMER));
-  assert.match(sent.at(-1).text, new RegExp(CUSTOMER_2));
-
-  // 5. Owner approves CUSTOMER via /duyetlocket
-  const prevSentCount = sent.length;
-  await moderation.handleCommand(approval(`/duyetlocket ${CUSTOMER}`, OWNER));
-
-  // Check that admin receives success reply and customer receives DM
-  const adminReply = sent.find((s) => s.id === GROUP && s.text.includes("ĐÃ DUYỆT THÀNH CÔNG"));
-  assert.ok(adminReply, "Admin should receive confirmation");
-
-  const customerDM = sent.find((s) => (s.id === CUSTOMER || s.threadId === CUSTOMER) && (s.type === 0 || s.type === undefined));
-  assert.ok(customerDM, "Customer should receive DM guide");
-  const rawText = customerDM.text || customerDM.msg;
-  const dmContent = typeof rawText === "object" ? (rawText.msg || "") : String(rawText || "");
-  assert.match(dmContent, /Link cấu hình/);
-  assert.match(dmContent, /SAO CHÉP link cấu hình/);
-  assert.match(dmContent, /làm theo từng bước là được nhé/);
-  if (typeof rawText === "object" && rawText.attachments) {
-    assert.ok(rawText.attachments.length > 0, "Should attach the video file");
-  }
-
-  // Order state is now approved
-  assert.equal(state.getLocketOrder(CUSTOMER).status, "approved");
-
-  // 6. If approved customer sends 'locketgold' again, bot detects and re-sends DM guide
-  await moderation.handleCommand({
-    type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: CUSTOMER, dName: "Khách VIP", content: "locketgold" },
+  assert.deepEqual(detailsFromObjParams, {
+    videoUrl: "https://cdn.example/from-object-params.mp4",
+    thumbnailUrl: "https://cdn.example/thumb-obj.jpg",
+    duration: 18,
   });
-  assert.match(sent.at(-1).text, /ĐÃ ĐƯỢC DUYỆT LOCKET GOLD TRƯỚC ĐÓ/);
 
-  // 7. Owner rejects CUSTOMER_2 via /tuchoilocket
-  await moderation.handleCommand(approval(`/tuchoilocket ${CUSTOMER_2}`, OWNER));
-  assert.match(sent.at(-1).text, /ĐÃ TỪ CHỐI ĐƠN LOCKET GOLD/);
-  assert.equal(state.getLocketOrder(CUSTOMER_2).status, "rejected");
+  const detailsFromNestedParams = extractVideoDetailsFromMessage({
+    data: {
+      content: {
+        description: "/upvideo",
+        params: JSON.stringify({
+          hdUrl: "https://cdn.example/nested-hd.mp4",
+          thumbnailUrl: "https://cdn.example/nested-thumb.jpg",
+        }),
+      },
+    },
+  });
+  assert.deepEqual(detailsFromNestedParams, {
+    videoUrl: "https://cdn.example/nested-hd.mp4",
+    thumbnailUrl: "https://cdn.example/nested-thumb.jpg",
+  });
+});
 
-  // /dslocket is now empty
-  await moderation.handleCommand(approval("/dslocket", OWNER));
-  assert.match(sent.at(-1).text, /không có đơn nào đang chờ duyệt/);
+test("/upload appends UPLOAD_TOKEN query param when configured", async (t) => {
+  const origToken = process.env.UPLOAD_TOKEN;
+  process.env.UPLOAD_TOKEN = "secret-token-123";
+  t.after(() => {
+    if (origToken === undefined) delete process.env.UPLOAD_TOKEN;
+    else process.env.UPLOAD_TOKEN = origToken;
+  });
 
-  // 8. Customizing model file link: /setmodel, /xemmodel
-  await moderation.handleCommand(approval("/setmodel https://drive.google.com/test-model.conf", OWNER));
-  assert.match(sent.at(-1).text, /ĐÃ CẬP NHẬT LINK CẤU HÌNH THÀNH CÔNG/);
-  assert.equal(state.getModelUrl(), "https://drive.google.com/test-model.conf");
-
-  await moderation.handleCommand(approval("/xemmodel", OWNER));
-  assert.match(sent.at(-1).text, /https:\/\/drive\.google\.com\/test-model\.conf/);
-
-  // Reset model to default
-  await moderation.handleCommand(approval("/setmodel default", OWNER));
-  assert.match(sent.at(-1).text, /ĐÃ ĐẶT LẠI LINK CẤU HÌNH VỀ MẶC ĐỊNH/);
-  assert.equal(state.getModelUrl(), "https://zalo-link-guard-1.onrender.com/download/model");
-
-  // 9. Customizing video link: /setvideo, /xemvideo
-  await moderation.handleCommand(approval("/setvideo https://youtu.be/custom-tutorial", OWNER));
-  assert.match(sent.at(-1).text, /ĐÃ CẬP NHẬT LINK VIDEO HƯỚNG DẪN THÀNH CÔNG/);
-  assert.equal(state.getVideoUrl(), "https://youtu.be/custom-tutorial");
-
-  await moderation.handleCommand(approval("/xemvideo", OWNER));
-  assert.match(sent.at(-1).text, /https:\/\/youtu\.be\/custom-tutorial/);
-
-  // 10. /upvideo guide when called without attachments or link
-  await moderation.handleCommand(approval("/upvideo", OWNER));
-  assert.match(sent.at(-1).text, /CÁCH CẬP NHẬT VIDEO HƯỚNG DẪN MỚI/);
-  assert.match(sent.at(-1).text, /https:\/\/zalo-link-guard-1\.onrender\.com\/upload/);
-
-  // 11. /upload web dashboard link command
+  const { sent, moderation } = fixture(t, { trustedUserIds: [OWNER] });
   await moderation.handleCommand(approval("/upload", OWNER));
-  assert.match(sent.at(-1).text, /TRANG WEB TẢI LÊN VIDEO & MODEL CẤU HÌNH LOCKET GOLD/);
-  assert.match(sent.at(-1).text, /https:\/\/zalo-link-guard-1\.onrender\.com\/upload/);
-
-  // Non-owner cannot call /upload or /upvideo
-  await moderation.handleCommand(approval("/upload", MEMBER));
-  assert.match(sent.at(-1).text, /Chỉ Chủ sở hữu bot mới có quyền/);
-
-  await moderation.handleCommand(approval("/upvideo", MEMBER));
-  assert.match(sent.at(-1).text, /Chỉ Chủ sở hữu bot mới có quyền/);
-
-  // 12. /upmodel guide when called without attachments or link
-  await moderation.handleCommand(approval("/upmodel", OWNER));
-  assert.match(sent.at(-1).text, /CÁCH CẬP NHẬT FILE MODEL \/ CẤU HÌNH MỚI/);
-
-  // 13. Direct video link via /upvideo (fallback when fetch fails in test environment)
-  await moderation.handleCommand(approval("/upvideo https://example.com/not-found-video.mp4", OWNER));
-  assert.match(sent.at(-1).text, /Bot đã chuyển sang lưu làm link video xem online/);
-  assert.equal(state.getVideoUrl(), "https://example.com/not-found-video.mp4");
+  assert.match(sent.at(-1).text, /\?token=secret-token-123/);
 });
+
+
+

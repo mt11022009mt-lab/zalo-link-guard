@@ -1,12 +1,13 @@
-import { existsSync, statSync, createReadStream, createWriteStream, mkdirSync } from "node:fs";
+import { existsSync, statSync, createReadStream, createWriteStream, mkdirSync, renameSync, unlinkSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { createServer } from "node:http";
 import { Zalo, ThreadType } from "zca-js";
 import { checkMessage, extractMessageLinks, isImageMessage } from "./policy.js";
 import { createModerationState } from "./state-store.js";
 import { createModeration } from "./moderation.js";
+import { getPublicBaseUrl } from "./moderation-state.js";
 import { createHistorySweep } from "./history-sweep.js";
 import { loginWithSession } from "./session.js";
 import { getVerifiedGroupInfo, isGroupAdmin } from "./group-roles.js";
@@ -39,11 +40,28 @@ const configPath = resolve(process.cwd(), "config.json");
 const { version } = createRequire(import.meta.url)("../package.json");
 console.log(`[BOT] phiên_bản=${version}`);
 const listingGroups = process.argv.includes("--list-groups");
-const debug = process.argv.includes("--debug");
 let config;
 let botStatus = "đang_khởi_động";
 let botError = null;
 let lastMessageTime = null;
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function isUploadAuthorized(req, urlObj) {
+  const expected = process.env.UPLOAD_TOKEN;
+  if (!expected) return true;
+  const headerToken = req.headers["x-upload-token"];
+  const queryToken = urlObj.searchParams.get("token");
+  const provided = typeof headerToken === "string" ? headerToken : queryToken;
+  return provided === expected;
+}
 
 const seenMessages = new Map();
 const messagesInFlight = new Set();
@@ -51,7 +69,10 @@ const messagesInFlight = new Set();
 // Khởi chạy HTTP Server để Render không bị timeout port scan và UptimeRobot ping 24/7
 const PORT = Number(process.env.PORT) || 3000;
 const server = createServer(async (req, res) => {
-  if (req.url === "/ping" || req.url === "/health") {
+  const urlObj = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  const pathname = urlObj.pathname;
+
+  if (pathname === "/ping" || pathname === "/health") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
     return res.end(JSON.stringify({
       status: "ok",
@@ -64,8 +85,7 @@ const server = createServer(async (req, res) => {
     }));
   }
 
-  if (req.url?.startsWith("/group")) {
-    const urlObj = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+  if (pathname.startsWith("/group")) {
     const gid = urlObj.searchParams.get("id") || config?.groupIds?.[0];
     try {
       if (!api || typeof api.getGroupInfo !== "function") {
@@ -85,109 +105,225 @@ const server = createServer(async (req, res) => {
     }
   }
 
-  if (req.url === "/download/model" || req.url === "/model") {
-    const modelPath = (state && typeof state.getModelPath === "function")
-      ? state.getModelPath()
-      : resolve(process.cwd(), "assets", "locket-model.mobileconfig");
-    if (existsSync(modelPath)) {
-      const stat = statSync(modelPath);
-      res.writeHead(200, {
-        "Content-Type": "application/x-apple-aspen-config",
-        "Content-Disposition": 'attachment; filename="locketgold.mobileconfig"',
-        "Content-Length": stat.size,
-      });
-      return createReadStream(modelPath).pipe(res);
-    }
-    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-    return res.end("File model chưa được tải lên máy chủ.");
-  }
-
-  if (req.url === "/download/video" || req.url === "/video") {
+  if (pathname === "/download/video" || pathname === "/video") {
     const videoPath = (state && typeof state.getVideoPath === "function")
       ? state.getVideoPath()
       : resolve(process.cwd(), "assets", "locket-video.mp4");
     if (existsSync(videoPath)) {
       const stat = statSync(videoPath);
+      const fileSize = stat.size;
+      if (req.method === "HEAD") {
+        res.writeHead(200, {
+          "Content-Type": "video/mp4",
+          "Accept-Ranges": "bytes",
+          "Content-Length": fileSize,
+        });
+        return res.end();
+      }
+      const range = req.headers.range;
+      if (range) {
+        const match = String(range).match(/^bytes=(\d*)-(\d*)$/i);
+        if (!match || (!match[1] && !match[2])) {
+          res.writeHead(416, { "Content-Range": `bytes */${fileSize}` });
+          return res.end();
+        }
+        let start;
+        let end;
+        if (!match[1]) {
+          const suffixLen = Number.parseInt(match[2], 10);
+          if (Number.isNaN(suffixLen) || suffixLen <= 0) {
+            res.writeHead(416, { "Content-Range": `bytes */${fileSize}` });
+            return res.end();
+          }
+          start = Math.max(0, fileSize - suffixLen);
+          end = fileSize - 1;
+        } else {
+          start = Number.parseInt(match[1], 10);
+          end = match[2] ? Math.min(Number.parseInt(match[2], 10), fileSize - 1) : fileSize - 1;
+        }
+        if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= fileSize || start > end) {
+          res.writeHead(416, { "Content-Range": `bytes */${fileSize}` });
+          return res.end();
+        }
+        res.writeHead(206, {
+          "Content-Range": `bytes ${start}-${end}/${fileSize}`,
+          "Accept-Ranges": "bytes",
+          "Content-Length": end - start + 1,
+          "Content-Type": "video/mp4",
+        });
+        const stream = createReadStream(videoPath, { start, end });
+        res.on("close", () => stream.destroy());
+        return stream.pipe(res);
+      }
       res.writeHead(200, {
         "Content-Type": "video/mp4",
-        "Content-Length": stat.size,
+        "Accept-Ranges": "bytes",
+        "Content-Length": fileSize,
       });
-      return createReadStream(videoPath).pipe(res);
+      const stream = createReadStream(videoPath);
+      res.on("close", () => stream.destroy());
+      return stream.pipe(res);
     }
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     return res.end("File video chưa được tải lên máy chủ.");
   }
 
-  if (req.url === "/api/info") {
+  if (pathname === "/api/info") {
     const videoPath = (state && typeof state.getVideoPath === "function")
       ? state.getVideoPath()
       : resolve(process.cwd(), "assets", "locket-video.mp4");
-    const modelPath = (state && typeof state.getModelPath === "function")
-      ? state.getModelPath()
-      : resolve(process.cwd(), "assets", "locket-model.mobileconfig");
     const videoExists = existsSync(videoPath);
-    const modelExists = existsSync(modelPath);
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
     return res.end(JSON.stringify({
-      videoUrl: state?.getVideoUrl?.() ?? "https://zalo-link-guard-1.onrender.com/download/video",
+      videoUrl: state?.getVideoUrl?.() ?? `${getPublicBaseUrl()}/download/video`,
+      videoMode: state?.getVideoMode?.() ?? "file",
       videoExists,
       videoSize: videoExists ? statSync(videoPath).size : 0,
-      modelUrl: state?.getModelUrl?.() ?? "https://zalo-link-guard-1.onrender.com/download/model",
-      modelExists,
-      modelSize: modelExists ? statSync(modelPath).size : 0,
+      videoMeta: state?.getVideoMeta?.() ?? null,
     }));
   }
 
-  if (req.method === "POST" && req.url.startsWith("/api/upload")) {
-    const urlObj = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-    const type = urlObj.searchParams.get("type") || "video";
-    const customName = urlObj.searchParams.get("filename") || (type === "video" ? "locket-video.mp4" : "locket-model.mobileconfig");
-    const targetFilename = type === "video"
-      ? "locket-video.mp4"
-      : (customName.endsWith(".conf") ? "locket-model.conf" : "locket-model.mobileconfig");
-    const assetsDir = resolve(process.cwd(), "assets");
-    mkdirSync(assetsDir, { recursive: true });
-    const targetPath = resolve(assetsDir, targetFilename);
-
-    const fileStream = createWriteStream(targetPath);
+  if (req.method === "POST" && pathname === "/api/upload") {
+    if (!isUploadAuthorized(req, urlObj)) {
+      res.writeHead(401, { "Content-Type": "application/json; charset=utf-8" });
+      return res.end(JSON.stringify({ error: "Unauthorized: UPLOAD_TOKEN không hợp lệ." }));
+    }
+    const MAX_UPLOAD_BYTES = 150 * 1024 * 1024;
+    const contentLength = Number(req.headers["content-length"]);
+    if (Number.isFinite(contentLength) && contentLength > MAX_UPLOAD_BYTES) {
+      res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
+      return res.end(JSON.stringify({ error: "File vượt quá giới hạn 150 MB." }));
+    }
+    const targetPath = process.env.STATE_DIR
+      ? resolve(process.env.STATE_DIR, "locket-video.mp4")
+      : resolve(process.cwd(), "assets", "locket-video.mp4");
+    mkdirSync(dirname(targetPath), { recursive: true });
+    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    const fileStream = createWriteStream(tmpPath);
     let totalBytes = 0;
+    let aborted = false;
+    let responded = false;
+    let renamed = false;
+
+    const cleanupTmp = () => {
+      if (existsSync(tmpPath)) {
+        try { unlinkSync(tmpPath); } catch {}
+      }
+    };
+
+    const sendJsonError = (status, message) => {
+      if (responded) return;
+      responded = true;
+      res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: message }));
+    };
+
+    fileStream.once("close", () => {
+      if (!renamed) cleanupTmp();
+    });
+
     req.on("data", (chunk) => {
+      if (aborted) return;
       totalBytes += chunk.length;
+      if (totalBytes > MAX_UPLOAD_BYTES) {
+        aborted = true;
+        req.unpipe(fileStream);
+        fileStream.destroy();
+        req.destroy();
+        sendJsonError(413, "File vượt quá giới hạn 150 MB.");
+      }
+    });
+    req.on("aborted", () => {
+      aborted = true;
+      req.unpipe(fileStream);
+      fileStream.destroy();
+    });
+    req.on("error", (err) => {
+      aborted = true;
+      req.unpipe(fileStream);
+      fileStream.destroy();
+      sendJsonError(500, err.message);
     });
     req.pipe(fileStream);
+
     fileStream.on("finish", async () => {
-      if (type === "video") {
-        state?.setVideoPath?.(targetPath);
-        state?.setVideoUrl?.("https://zalo-link-guard-1.onrender.com/download/video");
-      } else {
-        state?.setModelPath?.(targetPath);
-        state?.setModelUrl?.("https://zalo-link-guard-1.onrender.com/download/model");
+      if (aborted || responded) return;
+      if (totalBytes <= 0) {
+        return sendJsonError(400, "File tải lên rỗng (0 bytes).");
       }
-      await state?.flush?.();
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ success: true, size: totalBytes, file: targetFilename }));
+      try {
+        renameSync(tmpPath, targetPath);
+        renamed = true;
+        const videoUrl = `${getPublicBaseUrl()}/download/video`;
+        state?.setVideoPath?.(targetPath);
+        state?.setVideoUrl?.(videoUrl);
+        state?.setVideoMode?.("file");
+        state?.setVideoMeta?.({ source: "web", size: totalBytes, updatedAt: Date.now() });
+        await state?.flush?.();
+        responded = true;
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ success: true, size: totalBytes, file: "locket-video.mp4" }));
+      } catch (err) {
+        cleanupTmp();
+        sendJsonError(500, err.message);
+      }
     });
     fileStream.on("error", (err) => {
-      res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ error: err.message }));
+      aborted = true;
+      req.unpipe(fileStream);
+      sendJsonError(500, err.message);
     });
     return;
   }
 
-  if (req.method === "POST" && (req.url === "/api/set-urls" || req.url === "/api/set-video-url" || req.url === "/api/set-model-url")) {
-    let body = "";
-    req.on("data", (chunk) => { body += chunk; });
+  if (req.method === "POST" && (pathname === "/api/set-urls" || pathname === "/api/set-video-url")) {
+    if (!isUploadAuthorized(req, urlObj)) {
+      res.writeHead(401, { "Content-Type": "application/json; charset=utf-8" });
+      return res.end(JSON.stringify({ error: "Unauthorized: UPLOAD_TOKEN không hợp lệ." }));
+    }
+    const MAX_JSON_BODY = 16 * 1024;
+    let bodyBytes = 0;
+    const chunks = [];
+    let aborted = false;
+    req.on("data", (chunk) => {
+      if (aborted) return;
+      bodyBytes += chunk.length;
+      if (bodyBytes > MAX_JSON_BODY) {
+        aborted = true;
+        res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Dữ liệu gửi lên vượt quá giới hạn 16 KB." }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("error", (err) => {
+      if (aborted) return;
+      aborted = true;
+      if (!res.headersSent) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+    });
     req.on("end", async () => {
+      if (aborted) return;
       try {
+        const body = Buffer.concat(chunks).toString("utf8");
         const data = JSON.parse(body || "{}");
-        if (data.videoUrl) state?.setVideoUrl?.(String(data.videoUrl).trim());
-        if (data.modelUrl) state?.setModelUrl?.(String(data.modelUrl).trim());
+        const cleanUrl = typeof data.videoUrl === "string" ? data.videoUrl.trim() : "";
+        if (!/^https?:\/\/\S+$/i.test(cleanUrl)) {
+          res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+          return res.end(JSON.stringify({ error: "videoUrl phải là đường dẫn http:// hoặc https:// hợp lệ." }));
+        }
+        state?.setVideoUrl?.(cleanUrl);
+        state?.setVideoMode?.("url");
+        state?.setVideoMeta?.({ source: "url", size: 0, updatedAt: Date.now(), videoUrl: cleanUrl });
         await state?.flush?.();
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({
           success: true,
           videoUrl: state?.getVideoUrl?.(),
-          modelUrl: state?.getModelUrl?.(),
+          videoMode: state?.getVideoMode?.(),
         }));
       } catch (err) {
         res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
@@ -197,26 +333,20 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  if (req.url === "/upload" || req.url === "/webup" || req.url === "/trangup") {
+  if (pathname === "/upload" || pathname === "/webup" || pathname === "/trangup") {
     const videoPath = (state && typeof state.getVideoPath === "function")
       ? state.getVideoPath()
       : resolve(process.cwd(), "assets", "locket-video.mp4");
-    const modelPath = (state && typeof state.getModelPath === "function")
-      ? state.getModelPath()
-      : resolve(process.cwd(), "assets", "locket-model.mobileconfig");
     const videoExists = existsSync(videoPath);
     const videoSize = videoExists ? (statSync(videoPath).size / (1024 * 1024)).toFixed(2) + " MB" : "Chưa có";
-    const modelExists = existsSync(modelPath);
-    const modelSize = modelExists ? (statSync(modelPath).size / 1024).toFixed(2) + " KB" : "Chưa có";
-    const currentVideoUrl = state?.getVideoUrl?.() ?? "https://zalo-link-guard-1.onrender.com/download/video";
-    const currentModelUrl = state?.getModelUrl?.() ?? "https://zalo-link-guard-1.onrender.com/download/model";
+    const currentVideoUrl = state?.getVideoUrl?.() ?? `${getPublicBaseUrl()}/download/video`;
 
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     return res.end(`<!DOCTYPE html>
 <html lang="vi">
 <head>
   <meta charset="utf-8">
-  <title>Locket Gold - Tải Lên Video & Model Cấu Hình</title>
+  <title>Locket Gold - Tải Lên Video Hướng Dẫn</title>
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
   <style>
     * { box-sizing: border-box; }
@@ -230,7 +360,6 @@ const server = createServer(async (req, res) => {
     .info-badge { display: flex; justify-content: space-between; align-items: center; background: #0f172a; padding: 10px 14px; border-radius: 10px; margin-bottom: 14px; font-size: 13px; border: 1px solid #1e293b; }
     .badge-label { color: #94a3b8; }
     .badge-val { color: #34d399; font-weight: 600; font-family: monospace; }
-    .file-input-wrapper { position: relative; margin-bottom: 14px; }
     input[type="file"] { display: none; }
     .file-btn { display: block; width: 100%; background: #2563eb; color: #fff; text-align: center; padding: 12px; border-radius: 10px; font-weight: 600; font-size: 14px; cursor: pointer; transition: background 0.2s; border: none; }
     .file-btn:active { background: #1d4ed8; }
@@ -253,16 +382,15 @@ const server = createServer(async (req, res) => {
 <body>
   <div class="container">
     <div class="header">
-      <h1>🛡️ Locket Gold Manager</h1>
-      <p>Tải lên video hướng dẫn & file model cấu hình cho bot Zalo</p>
+      <h1>🛡️ Locket Gold Video Manager</h1>
+      <p>Tải lên video MP4 hoặc dán link video hướng dẫn cho bot Zalo</p>
     </div>
 
-    <!-- VIDEO UPLOAD CARD -->
     <div class="card">
-      <h2>🎥 Video Hướng Dẫn</h2>
+      <h2>🎥 Upload Video MP4</h2>
       <div class="info-badge">
         <span class="badge-label">File trên máy chủ:</span>
-        <span class="badge-val" id="videoStat">\${videoExists ? "Đã sẵn sàng (" + videoSize + ")" : "Chưa có"}</span>
+        <span class="badge-val" id="videoStat">${escapeHtml(videoExists ? "Đã sẵn sàng (" + videoSize + ")" : "Chưa có")}</span>
       </div>
 
       <label class="file-btn" for="videoFileInput">📁 Chọn Video (.mp4 / Album)</label>
@@ -273,49 +401,24 @@ const server = createServer(async (req, res) => {
         <div class="progress-bar" id="videoProgress"></div>
       </div>
 
-      <button class="btn-upload" id="videoUploadBtn" disabled onclick="uploadFile('video')">🚀 Bắt Đầu Tải Video Lên</button>
+      <button class="btn-upload" id="videoUploadBtn" disabled onclick="uploadVideo()">🚀 Bắt Đầu Tải Video Lên</button>
       <div class="status-msg" id="videoMsg"></div>
 
-      \${videoExists ? '<video controls preload="metadata" src="/download/video"></video>' : ''}
+      ${videoExists ? '<video controls preload="metadata" src="/download/video"></video>' : ''}
     </div>
 
-    <!-- MODEL UPLOAD CARD -->
     <div class="card">
-      <h2>⚙️ File Model Cấu Hình</h2>
-      <div class="info-badge">
-        <span class="badge-label">File trên máy chủ:</span>
-        <span class="badge-val" id="modelStat">\${modelExists ? "Đã sẵn sàng (" + modelSize + ")" : "Chưa có"}</span>
-      </div>
-
-      <label class="file-btn" for="modelFileInput" style="background:#0284c7;">📁 Chọn File (.conf / .mobileconfig)</label>
-      <input type="file" id="modelFileInput" accept=".conf,.mobileconfig,text/plain">
-      <div class="selected-name" id="modelFileName">Chưa chọn file cấu hình nào</div>
-
-      <div class="progress-bar-container" id="modelProgressWrap">
-        <div class="progress-bar" id="modelProgress"></div>
-      </div>
-
-      <button class="btn-upload" id="modelUploadBtn" style="background:#0284c7;" disabled onclick="uploadFile('model')">🚀 Bắt Đầu Tải Model Lên</button>
-      <div class="status-msg" id="modelMsg"></div>
-    </div>
-
-    <!-- DIRECT URL CARD -->
-    <div class="card">
-      <h2>🔗 Hoặc Dán Đường Link Trực Tiếp</h2>
+      <h2>🔗 Hoặc Dán Link Video Online</h2>
       <div class="form-group">
         <label>Link Video Online (YouTube, TikTok, Drive...):</label>
-        <input class="form-control" type="url" id="inputVideoUrl" value="\${currentVideoUrl}">
+        <input class="form-control" type="url" id="inputVideoUrl" value="${escapeHtml(currentVideoUrl)}">
       </div>
-      <div class="form-group">
-        <label>Link Model Cấu Hình (Để khách sao chép):</label>
-        <input class="form-control" type="url" id="inputModelUrl" value="\${currentModelUrl}">
-      </div>
-      <button class="btn-save" onclick="saveUrls()">💾 Lưu Đường Link</button>
+      <button class="btn-save" onclick="saveUrl()">💾 Lưu Link Video</button>
       <div class="status-msg" id="urlMsg"></div>
     </div>
 
     <div class="guide-box">
-      💡 <b>Mẹo nhanh:</b> Sau khi tải lên thành công, bot sẽ tự động dùng video và link cấu hình này mỗi khi bạn gõ <code>/duyetlocket &lt;UID&gt;</code>.<br>
+      💡 <b>Hướng dẫn sử dụng:</b> Sau khi tải lên thành công, chỉ cần gõ <code>locket gold</code> trong nhóm hoặc tin nhắn riêng để bot tự động gửi video này.<br>
       Bạn cũng có thể gửi video trực tiếp trong Zalo với caption <code>/upvideo</code> hoặc gõ <code>/upvideo &lt;link&gt;</code>.
     </div>
   </div>
@@ -331,34 +434,24 @@ const server = createServer(async (req, res) => {
       }
     });
 
-    const mInput = document.getElementById('modelFileInput');
-    const mName = document.getElementById('modelFileName');
-    const mBtn = document.getElementById('modelUploadBtn');
-    mInput.addEventListener('change', () => {
-      if (mInput.files.length) {
-        mName.textContent = mInput.files[0].name + " (" + (mInput.files[0].size / 1024).toFixed(2) + " KB)";
-        mBtn.disabled = false;
-      }
-    });
-
-    function uploadFile(type) {
-      const input = type === 'video' ? vInput : mInput;
-      const file = input.files[0];
+    function uploadVideo() {
+      const file = vInput.files[0];
       if (!file) return;
 
-      const progressWrap = document.getElementById(type + 'ProgressWrap');
-      const progressBar = document.getElementById(type + 'Progress');
-      const msg = document.getElementById(type + 'Msg');
-      const btn = document.getElementById(type + 'UploadBtn');
+      const progressWrap = document.getElementById('videoProgressWrap');
+      const progressBar = document.getElementById('videoProgress');
+      const msg = document.getElementById('videoMsg');
 
-      btn.disabled = true;
+      vBtn.disabled = true;
       progressWrap.style.display = 'block';
       progressBar.style.width = '0%';
       msg.textContent = '⏳ Đang tải lên máy chủ...';
       msg.style.color = '#38bdf8';
 
+      const uploadToken = new URLSearchParams(window.location.search).get('token') || '';
       const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/upload?type=' + type + '&filename=' + encodeURIComponent(file.name));
+      xhr.open('POST', '/api/upload?type=video&filename=' + encodeURIComponent(file.name));
+      if (uploadToken) xhr.setRequestHeader('x-upload-token', uploadToken);
 
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable) {
@@ -371,40 +464,42 @@ const server = createServer(async (req, res) => {
       xhr.onload = () => {
         if (xhr.status === 200) {
           progressBar.style.width = '100%';
-          msg.textContent = '🎉 Tải lên thành công! Bot đã cập nhật ' + (type === 'video' ? 'video' : 'model') + ' mới.';
+          msg.textContent = '🎉 Tải lên thành công! Bot đã cập nhật video mới.';
           msg.style.color = '#34d399';
           setTimeout(() => window.location.reload(), 1500);
         } else {
           msg.textContent = '❌ Lỗi tải lên: ' + xhr.responseText;
           msg.style.color = '#f87171';
-          btn.disabled = false;
+          vBtn.disabled = false;
         }
       };
 
       xhr.onerror = () => {
         msg.textContent = '❌ Mất kết nối tới máy chủ khi đang tải lên!';
         msg.style.color = '#f87171';
-        btn.disabled = false;
+        vBtn.disabled = false;
       };
 
       xhr.send(file);
     }
 
-    async function saveUrls() {
+    async function saveUrl() {
       const vUrl = document.getElementById('inputVideoUrl').value.trim();
-      const mUrl = document.getElementById('inputModelUrl').value.trim();
       const msg = document.getElementById('urlMsg');
       msg.textContent = '⏳ Đang lưu...';
       msg.style.color = '#38bdf8';
       try {
-        const res = await fetch('/api/set-urls', {
+        const uploadToken = new URLSearchParams(window.location.search).get('token') || '';
+        const headers = { 'Content-Type': 'application/json' };
+        if (uploadToken) headers['x-upload-token'] = uploadToken;
+        const res = await fetch('/api/set-video-url', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ videoUrl: vUrl, modelUrl: mUrl })
+          headers,
+          body: JSON.stringify({ videoUrl: vUrl })
         });
         const data = await res.json();
         if (data.success) {
-          msg.textContent = '✅ Đã lưu cấu hình đường link thành công!';
+          msg.textContent = '✅ Đã lưu link video thành công!';
           msg.style.color = '#34d399';
         } else {
           msg.textContent = '❌ Lỗi: ' + data.error;
@@ -420,7 +515,7 @@ const server = createServer(async (req, res) => {
 </html>`);
   }
 
-  if (req.url === "/debug" || req.url === "/status") {
+  if (pathname === "/debug" || pathname === "/status") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
     return res.end(JSON.stringify({
       version,
@@ -475,14 +570,14 @@ const server = createServer(async (req, res) => {
 </head>
 <body>
   <div class="card">
-    <div class="status"><span class="status-dot"></span> ${botStatus.toUpperCase()}</div>
+    <div class="status"><span class="status-dot"></span> ${escapeHtml(botStatus.toUpperCase())}</div>
     <h1>🛡️ Zalo Link Guard Bot</h1>
     <p>Hệ thống tự động lọc link quảng cáo & chặn spam ảnh Zalo.</p>
-    <div class="info-row"><span class="info-label">Phiên bản:</span><span class="info-value">v${version}</span></div>
+    <div class="info-row"><span class="info-label">Phiên bản:</span><span class="info-value">v${escapeHtml(version)}</span></div>
     <div class="info-row"><span class="info-label">Nhóm theo dõi:</span><span class="info-value">${config?.groupIds?.length ?? 0} nhóm</span></div>
     <div class="info-row"><span class="info-label">Uptime:</span><span class="info-value">${Math.floor(process.uptime())}s</span></div>
     <div class="info-row"><span class="info-label">Chế độ chặn ảnh:</span><span class="info-value">${config?.blockImages !== false ? "BẬT" : "TẮT"}</span></div>
-    ${botError ? `<div class="info-row" style="color:#f87171;"><span class="info-label" style="color:#f87171;">Lỗi:</span><span class="info-value">${botError}</span></div>` : ""}
+    ${botError ? `<div class="info-row" style="color:#f87171;"><span class="info-label" style="color:#f87171;">Lỗi:</span><span class="info-value">${escapeHtml(botError)}</span></div>` : ""}
   </div>
 </body>
 </html>`);
@@ -661,39 +756,12 @@ async function processMessage(message, { source = "live" } = {}) {
   if (message.type !== ThreadType.Group) return;
   if (state?.isGroupDisabled?.(String(message.threadId))) return;
   if (source === "history" && typeof message.data?.content === "string" &&
-      /^\s*\/(?:kick|duyetkick|tuchoikick|vipham|tha|xoavipham|tatbot|offbot|pause|batbot|onbot|resume|status|botinfo|help|myid|ai|ask|chat|gemini|chiqtv|qtvonly|adminonly|khoachat|lockchat|mochat|unlockchat|khoaqtv|lockqtv|strictqtv|themuser|adduser|thembotuser|xoauser|deluser|xoabotuser|removeuser|dsuser|listuser|userlist|mute|camchat|unmute|mopchat|bomute|dsmute|listmute|dsbicam|railink|stoprai|trangthairai|dsnhom|danhsachnhom|themtarget|xoatarget|joinnhom|quetnhom|quetlink|locnhom|donnhom|gioihanrai|limitrai|setlimit|locketgold|locket|duyetlocket|tuchoilocket|dslocket|locketlist|sethuongdan|xemhuongdan|resethuongdan|setmodel|capnhatmodel|xemmodel|setvideo|capnhatvideo|xemvideo|upvideo|uploadvideo|taivideo|upmodel|taimodel|upload|webup|trangup)(?:\s|$)/i.test(message.data.content)) return;
+      /^\s*\/(?:kick|duyetkick|tuchoikick|vipham|tha|tatbot|batbot|status|help|ai|upvideo|upload|railink|stoprai|trangthairai|dsnhom|danhsachnhom|themtarget|xoatarget|joinnhom|quetnhom|quetlink|locnhom|donnhom|gioihanrai|limitrai|setlimit)(?:\s|$)/i.test(message.data.content)) return;
   const messageKey = message.data?.msgId && `${message.threadId}:${message.data.msgId}`;
   if (messageKey && (seenMessages.has(messageKey) || messagesInFlight.has(messageKey))) return;
 
   const isTargetGroup = config.groupIds.includes(String(message.threadId)) || Boolean(state?.isGroupActive?.(message.threadId, config.groupIds));
   if (!isTargetGroup) return; // Chống bật bot bừa bãi: Chỉ xử lý nhóm đã được kích hoạt
-
-  // Kiểm tra thành viên có đang bị cấm chat (Mute) trong nhóm này không
-  const isMuted = state?.isMemberMuted?.(String(message.threadId), String(message.data?.uidFrom));
-  if (isMuted) {
-    const { msgId, cliMsgId, uidFrom } = message.data || {};
-    const details = `thành_viên_bị_mute=${uidFrom} nhóm=${message.threadId} tin=${msgId}`;
-    console.log(`[CẤM CHAT - MUTE] Phát hiện tin nhắn từ ${details} -> Đang tiến hành xóa tức thì...`);
-    try {
-      await api.deleteMessage({
-        type: ThreadType.Group,
-        threadId: message.threadId,
-        data: { msgId, cliMsgId, uidFrom },
-      }, false);
-      console.log(`[ĐÃ XÓA TIN MUTE] Thành công: ${details}`);
-    } catch (err) {
-      if (typeof api.undo === "function") {
-        try {
-          await api.undo({ msgId, cliMsgId }, message.threadId, ThreadType.Group);
-          console.log(`[ĐÃ THU HỒI TIN MUTE] Thành công: ${details}`);
-        } catch (uErr) {
-          console.error(`[LỖI XÓA TIN MUTE] ${details}:`, uErr.message);
-        }
-      }
-    }
-    markSeen(messageKey);
-    return;
-  }
 
   const isImage = isImageMessage(message);
   const links = extractMessageLinks(message);

@@ -1,9 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ModerationState } from "../src/moderation-state.js";
+import {
+  DEFAULT_RENDER_URL,
+  ModerationState,
+  getPublicBaseUrl,
+} from "../src/moderation-state.js";
 
 test("a temporary database write failure does not poison later counter saves", async () => {
   let attempts = 0;
@@ -26,45 +30,13 @@ test("a temporary database write failure does not poison later counter saves", a
   assert.equal(persisted.incidents.length, 2);
 });
 
-test("allowed users whitelist management in ModerationState", (t) => {
+test("activeGroups and disabledGroups management in ModerationState", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "mod-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const state = new ModerationState(join(dir, "state.json"), {
     initialData: { version: 1, incidents: [], cases: [], manualKicks: [] },
   });
 
-  assert.deepEqual(state.getAllowedUsers(), []);
-  assert.equal(state.isUserAllowed("123"), false);
-
-  assert.equal(state.addAllowedUser("123"), true);
-  assert.equal(state.addAllowedUser("123"), false); // duplicate
-  assert.equal(state.addAllowedUser("456"), true);
-  assert.deepEqual(state.getAllowedUsers(), ["123", "456"]);
-  assert.equal(state.isUserAllowed("123"), true);
-  assert.equal(state.isUserAllowed("456"), true);
-  assert.equal(state.isUserAllowed("789"), false);
-
-  assert.equal(state.removeAllowedUser("123"), true);
-  assert.equal(state.removeAllowedUser("123"), false);
-  assert.deepEqual(state.getAllowedUsers(), ["456"]);
-  assert.equal(state.isUserAllowed("123"), false);
-});
-
-test("strictAdminOnly and activeGroups management in ModerationState", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "mod-test-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const state = new ModerationState(join(dir, "state.json"), {
-    initialData: { version: 1, incidents: [], cases: [], manualKicks: [] },
-  });
-
-  // strictAdminOnly
-  assert.equal(state.isStrictAdminOnly("g1"), false);
-  state.setStrictAdminOnly("g1", true);
-  assert.equal(state.isStrictAdminOnly("g1"), true);
-  state.setStrictAdminOnly("g1", false);
-  assert.equal(state.isStrictAdminOnly("g1"), false);
-
-  // activeGroups
   assert.equal(state.isGroupActive("g1", ["cfg-group"]), false);
   assert.equal(state.isGroupActive("cfg-group", ["cfg-group"]), true);
 
@@ -81,99 +53,93 @@ test("strictAdminOnly and activeGroups management in ModerationState", (t) => {
   assert.equal(state.isGroupActive("g1", ["cfg-group"]), false);
 });
 
-test("mute, unmute, and expiration in ModerationState", (t) => {
-  let currentTime = 1_000_000;
-  const dir = mkdtempSync(join(tmpdir(), "mod-test-"));
+test("getPublicBaseUrl and legacy URL migration in ModerationState", (t) => {
+  assert.equal(DEFAULT_RENDER_URL, "https://zalo-link-guard-netf.onrender.com");
+  assert.equal(getPublicBaseUrl({}), DEFAULT_RENDER_URL);
+  assert.equal(
+    getPublicBaseUrl({ RENDER_EXTERNAL_URL: "https://custom.onrender.com///" }),
+    "https://custom.onrender.com",
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "mod-migrate-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const state = new ModerationState(join(dir, "state.json"), {
-    now: () => currentTime,
-    initialData: { version: 1, incidents: [], cases: [], manualKicks: [] },
+    initialData: {
+      version: 1,
+      incidents: [],
+      cases: [],
+      manualKicks: [],
+      locketVideoUrl: "https://zalo-link-guard-1.onrender.com/download/video",
+      locketOrders: [{ uid: "legacy" }],
+      mutedMembers: [{ userId: "legacy" }],
+    },
   });
 
-  assert.equal(state.isMemberMuted("g1", "user-1"), false);
-  assert.deepEqual(state.getMutedMembers("g1"), []);
+  assert.equal(state.getVideoUrl(), `${DEFAULT_RENDER_URL}/download/video`);
+  assert.equal(state.data.locketVideoUrl, `${DEFAULT_RENDER_URL}/download/video`);
 
-  // Mute user-1 for 60 seconds (60,000 ms)
-  state.muteMember({ groupId: "g1", userId: "user-1", mutedBy: "admin-1", durationMs: 60_000, reason: "spam" });
-  assert.equal(state.isMemberMuted("g1", "user-1"), true);
-  assert.equal(state.isMemberMuted("g1", "user-2"), false);
-  assert.equal(state.getMutedMembers("g1").length, 1);
-
-  // Advance time by 30 seconds -> still muted
-  currentTime += 30_000;
-  assert.equal(state.isMemberMuted("g1", "user-1"), true);
-
-  // Unmute early
-  assert.equal(state.unmuteMember("g1", "user-1"), true);
-  assert.equal(state.isMemberMuted("g1", "user-1"), false);
-
-  // Re-mute user-1 for 60 seconds, then advance past expiration
-  state.muteMember({ groupId: "g1", userId: "user-1", mutedBy: "admin-1", durationMs: 60_000 });
-  currentTime += 65_000;
-  assert.equal(state.isMemberMuted("g1", "user-1"), false);
-  assert.deepEqual(state.getMutedMembers("g1"), []);
+  state.data.locketVideoUrl = "https://zalo-link-guard-1.onrender.com/download/video";
+  assert.equal(state.getVideoUrl(), `${DEFAULT_RENDER_URL}/download/video`);
 });
 
-test("locket gold orders and instructions management in ModerationState", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "mod-test-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+test("Video Memory management and getVideoPath priority in ModerationState", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "mod-video-"));
+  const stateDir = mkdtempSync(join(tmpdir(), "mod-state-dir-"));
+  const assetsDir = mkdtempSync(join(tmpdir(), "mod-assets-dir-"));
+  const prevStateDir = process.env.STATE_DIR;
+  t.after(() => {
+    if (prevStateDir === undefined) delete process.env.STATE_DIR;
+    else process.env.STATE_DIR = prevStateDir;
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(assetsDir, { recursive: true, force: true });
+  });
+
+  delete process.env.STATE_DIR;
   const state = new ModerationState(join(dir, "state.json"), {
     initialData: { version: 1, incidents: [], cases: [], manualKicks: [] },
   });
 
-  // Default instruction
-  assert.match(state.getLocketInstruction(), /HƯỚNG DẪN KÍCH HOẠT LOCKET GOLD/);
-  assert.match(state.getLocketInstruction(), /Shadowrocket/);
+  // Defaults
+  assert.equal(state.getVideoMode(), "file");
+  assert.equal(state.getVideoMeta(), null);
+  assert.equal(state.getVideoUrl(), `${DEFAULT_RENDER_URL}/download/video`);
+  assert.equal(state.getVideoPath(assetsDir), join(assetsDir, "locket-video.mp4"));
 
-  // Custom instruction
-  state.setLocketInstruction("Hướng dẫn tùy chỉnh bước 1 2 3");
-  assert.equal(state.getLocketInstruction(), "Hướng dẫn tùy chỉnh bước 1 2 3");
-  state.resetLocketInstruction();
-  assert.match(state.getLocketInstruction(), /HƯỚNG DẪN KÍCH HOẠT LOCKET GOLD/);
+  // STATE_DIR fallback when file exists there
+  process.env.STATE_DIR = stateDir;
+  const stateVideo = join(stateDir, "locket-video.mp4");
+  writeFileSync(stateVideo, "state-video");
+  assert.equal(state.getVideoPath(assetsDir), stateVideo);
 
-  // Create order
-  assert.deepEqual(state.listPendingLocketOrders(), []);
-  const res1 = state.createLocketOrder({ uid: "user-100", name: "Khách 1" });
-  assert.equal(res1.isNew, true);
-  assert.equal(res1.order.uid, "user-100");
-  assert.equal(res1.order.status, "pending");
+  // Saved videoPath takes priority if it exists
+  const savedVideo = join(dir, "custom.mp4");
+  writeFileSync(savedVideo, "custom-video");
+  state.setVideoPath(savedVideo);
+  assert.equal(state.getVideoPath(assetsDir), savedVideo);
 
-  // Duplicate create updates timestamp but isNew is false
-  const res2 = state.createLocketOrder({ uid: "user-100", name: "Khách 1 Đổi Tên" });
-  assert.equal(res2.isNew, false);
-  assert.equal(res2.order.name, "Khách 1 Đổi Tên");
-
-  // Add another order
-  state.createLocketOrder({ uid: "user-200", name: "Khách 2" });
-  assert.equal(state.listPendingLocketOrders().length, 2);
-
-  // Approve user-100
-  const approved = state.approveLocketOrder("user-100", "admin-999");
-  assert.equal(approved.status, "approved");
-  assert.equal(approved.approvedBy, "admin-999");
-
-  // Only user-200 remains pending
-  const pending = state.listPendingLocketOrders();
-  assert.equal(pending.length, 1);
-  assert.equal(pending[0].uid, "user-200");
-
-  // Reject user-200
-  const rejected = state.rejectLocketOrder("user-200", "admin-999");
-  assert.equal(rejected.status, "rejected");
-  assert.equal(state.listPendingLocketOrders().length, 0);
-
-  // Approve a direct UID that had no prior order
-  const directApproved = state.approveLocketOrder("user-300", "admin-999");
-  assert.equal(directApproved.status, "approved");
-  assert.equal(state.getLocketOrder("user-300").status, "approved");
-
-  // Model URL and Video URL management
-  assert.equal(state.getModelUrl(), "https://zalo-link-guard-1.onrender.com/download/model");
-  assert.equal(state.getVideoUrl(), "https://zalo-link-guard-1.onrender.com/download/video");
-
-  state.setModelUrl("https://example.com/custom-model.conf");
-  assert.equal(state.getModelUrl(), "https://example.com/custom-model.conf");
-
+  // URL, mode, meta setters
+  state.setVideoMode("url");
+  assert.equal(state.getVideoMode(), "url");
   state.setVideoUrl("https://example.com/custom-video.mp4");
   assert.equal(state.getVideoUrl(), "https://example.com/custom-video.mp4");
+  state.setVideoMeta({
+    source: "zalo",
+    size: 1234,
+    updatedAt: 999,
+    videoUrl: "https://example.com/custom-video.mp4",
+    thumbnailUrl: "https://example.com/thumb.jpg",
+    duration: 15,
+    width: 720,
+    height: 1280,
+  });
+  assert.equal(state.getVideoMeta().source, "zalo");
+  assert.equal(state.getVideoMeta().duration, 15);
+
+  // resetVideo restores defaults
+  state.resetVideo();
+  assert.equal(state.data.locketVideoPath, "");
+  assert.equal(state.getVideoUrl(), `${DEFAULT_RENDER_URL}/download/video`);
+  assert.equal(state.getVideoMode(), "file");
+  assert.equal(state.getVideoMeta(), null);
 });

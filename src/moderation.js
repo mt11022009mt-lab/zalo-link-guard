@@ -1,73 +1,100 @@
-import { existsSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { once } from "node:events";
+import { createWriteStream, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
 import { ThreadType } from "zca-js";
 import { getVerifiedGroupInfo, isGroupAdmin as isAdmin } from "./group-roles.js";
-import { DEFAULT_LOCKET_INSTRUCTION } from "./moderation-state.js";
+import { getPublicBaseUrl } from "./moderation-state.js";
 
-export function getCommandText(message) {
-  if (!message || !message.data) return "";
-  const data = message.data;
+const { version } = createRequire(import.meta.url)("../package.json");
 
-  // Nếu là tin nhắn tự gửi (isSelf - ví dụ bot owner gõ lệnh trực tiếp trên Zalo Desktop bằng nick bot):
-  // Chỉ nhận diện khi nội dung là lệnh slash command rõ ràng (bắt đầu bằng "/")
-  if (message.isSelf) {
-    if (typeof data.content === "string" && data.content.trim().startsWith("/")) {
-      return data.content.trim();
-    }
-    return "";
-  }
+const MAX_DOWNLOAD_BYTES = 150 * 1024 * 1024; // 150 MB
+const DOWNLOAD_TIMEOUT_MS = 60_000;
+const OBJECT_TEXT_KEYS = ["description", "desc", "caption", "text", "msg", "title", "content"];
+const VIDEO_URL_KEYS = [
+  "videoUrl", "video_url", "hdUrl", "hd", "fileUrl", "file_url",
+  "directUrl", "downloadUrl", "oriUrl", "normalUrl", "href", "url", "link",
+];
+const THUMB_URL_KEYS = ["thumbnailUrl", "thumbUrl", "thumb_url", "thumb"];
+const IMAGE_EXT_RE = /\.(?:jpg|jpeg|png|webp|gif)(?:[?#].*)?$/i;
 
-  // 1. Direct string content
-  if (typeof data.content === "string") {
-    const trimmed = data.content.trim();
-    if (trimmed.startsWith("/")) return trimmed;
-    if (trimmed.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        const fromObj = findSlashCommandInObject(parsed);
-        if (fromObj) return fromObj;
-      } catch {}
-    }
-  }
-
-  // 2. Object content (e.g. chat.link, rich attachments)
-  if (data.content && typeof data.content === "object") {
-    const fromObj = findSlashCommandInObject(data.content);
-    if (fromObj) return fromObj;
-  }
-
-  // 3. Fallback fields on message.data
-  for (const key of ["msg", "caption", "description", "desc"]) {
-    if (typeof data[key] === "string" && data[key].trim().startsWith("/")) {
-      return data[key].trim();
-    }
-  }
-
-  // 4. Params field (often JSON string)
-  if (typeof data.params === "string" && data.params.trim().startsWith("{")) {
-    try {
-      const parsed = JSON.parse(data.params);
-      const fromObj = findSlashCommandInObject(parsed);
-      if (fromObj) return fromObj;
-    } catch {}
-  }
-
-  return typeof data.content === "string" ? data.content.trim() : "";
+function isLocketPhrase(val) {
+  return /^(?:locket\s*gold|locketgold)$/i.test(val);
 }
 
-function findSlashCommandInObject(obj) {
+function isCommandTrigger(val, allowLocketPhrase = false) {
+  if (typeof val !== "string") return false;
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  return trimmed.startsWith("/") || (allowLocketPhrase && isLocketPhrase(trimmed));
+}
+
+function findSlashCommandInObject(obj, allowLocketPhrase = false) {
   if (!obj || typeof obj !== "object") return "";
-  for (const key of ["description", "desc", "caption", "text", "msg", "title", "content"]) {
+  for (const key of OBJECT_TEXT_KEYS) {
     const val = obj[key];
-    if (typeof val === "string" && val.trim().startsWith("/")) {
+    if (isCommandTrigger(val, allowLocketPhrase)) {
       return val.trim();
     }
   }
   return "";
 }
 
+function safeJsonParse(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
-const COMMAND_RE = /^\/(kick|duyetkick|tuchoikick|vipham|tha|xoavipham|tatbot|offbot|pause|batbot|onbot|resume|botinfo|status|help|myid|ai|ask|chat|gemini|chiqtv|qtvonly|adminonly|khoachat|lockchat|mochat|unlockchat|khoaqtv|lockqtv|strictqtv|themuser|adduser|thembotuser|xoauser|deluser|xoabotuser|removeuser|dsuser|listuser|userlist|mute|camchat|unmute|mopchat|bomute|dsmute|listmute|dsbicam|locketgold|locket|duyetlocket|tuchoilocket|dslocket|locketlist|sethuongdan|xemhuongdan|resethuongdan|setmodel|capnhatmodel|xemmodel|setvideo|capnhatvideo|xemvideo|upvideo|uploadvideo|taivideo|upmodel|taimodel|upload|webup|trangup)(?:\s|$)/i;
+export function getCommandText(message) {
+  if (!message || !message.data) return "";
+  const data = message.data;
+  const isSelf = Boolean(message.isSelf);
+
+  // 1. Direct string content (or JSON string inside content)
+  if (typeof data.content === "string") {
+    const trimmed = data.content.trim();
+    if (isCommandTrigger(trimmed, isSelf)) return trimmed;
+    const parsed = safeJsonParse(trimmed);
+    if (parsed) {
+      const fromObj = findSlashCommandInObject(parsed, isSelf);
+      if (fromObj) return fromObj;
+    }
+  }
+
+  // 2. Object content (e.g. chat.link, rich attachments)
+  if (data.content && typeof data.content === "object") {
+    const fromObj = findSlashCommandInObject(data.content, isSelf);
+    if (fromObj) return fromObj;
+  }
+
+  // 3. Fallback fields on message.data
+  for (const key of ["msg", "caption", "description", "desc"]) {
+    if (isCommandTrigger(data[key], isSelf)) {
+      return data[key].trim();
+    }
+  }
+
+  // 4. Params field (often JSON string)
+  const parsedParams = safeJsonParse(data.params);
+  if (parsedParams) {
+    const fromObj = findSlashCommandInObject(parsedParams, isSelf);
+    if (fromObj) return fromObj;
+  }
+
+  // Với tin nhắn tự gửi (isSelf), tuyệt đối không trả về câu văn thường để tránh AI/video self-loop
+  if (isSelf) return "";
+
+  return typeof data.content === "string" ? data.content.trim() : "";
+}
+
+const COMMAND_RE = /^\/(kick|duyetkick|tuchoikick|vipham|tha|tatbot|batbot|status|help|ai|upvideo|upload)(?:\s|$)/i;
 
 export function normalizeDownloadUrl(url) {
   if (!url || typeof url !== "string") return url;
@@ -87,166 +114,193 @@ export function formatBytes(bytes) {
 
 export async function downloadFileTo(url, targetPath) {
   const normUrl = normalizeDownloadUrl(url);
-  const res = await fetch(normUrl, {
-    headers: {
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    },
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
-  const arrayBuffer = await res.arrayBuffer();
-  const buffer = Buffer.from(arrayBuffer);
-  writeFileSync(targetPath, buffer);
-  return buffer.length;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  let fileStream = null;
+
+  const closeAndCleanup = async () => {
+    if (fileStream) {
+      try {
+        if (!fileStream.destroyed && !fileStream.closed) {
+          fileStream.destroy();
+          await once(fileStream, "close").catch(() => {});
+        }
+      } catch {}
+    }
+    if (existsSync(tmpPath)) {
+      try { unlinkSync(tmpPath); } catch {}
+    }
+  };
+
+  try {
+    const res = await fetch(normUrl, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+
+    const contentType = String(res.headers?.get?.("content-type") || "").toLowerCase();
+    if (contentType.includes("text/html")) {
+      throw new Error("Link trả về trang HTML thay vì file video trực tiếp.");
+    }
+
+    const contentLength = Number(res.headers?.get?.("content-length"));
+    if (Number.isFinite(contentLength) && contentLength > MAX_DOWNLOAD_BYTES) {
+      throw new Error(`File vượt quá giới hạn ${formatBytes(MAX_DOWNLOAD_BYTES)}.`);
+    }
+
+    mkdirSync(dirname(targetPath), { recursive: true });
+    let totalBytes = 0;
+    let checkedHeader = false;
+
+    const checkAndWriteChunk = async (rawChunk) => {
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      if (chunk.length === 0) return;
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_DOWNLOAD_BYTES) {
+        controller.abort();
+        throw new Error(`File vượt quá giới hạn ${formatBytes(MAX_DOWNLOAD_BYTES)}.`);
+      }
+      if (!checkedHeader) {
+        checkedHeader = true;
+        const head = chunk.subarray(0, 256).toString("utf8").trimStart().toLowerCase();
+        if (head.startsWith("<!doctype") || head.startsWith("<html")) {
+          controller.abort();
+          throw new Error("Nội dung tải về là HTML, không phải file video.");
+        }
+      }
+      if (!fileStream) {
+        fileStream = createWriteStream(tmpPath);
+      }
+      if (!fileStream.write(chunk)) {
+        await once(fileStream, "drain");
+      }
+    };
+
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) await checkAndWriteChunk(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else if (res.body && typeof res.body[Symbol.asyncIterator] === "function") {
+      for await (const chunk of res.body) {
+        await checkAndWriteChunk(chunk);
+      }
+    } else if (typeof res.arrayBuffer === "function") {
+      const buffer = Buffer.from(await res.arrayBuffer());
+      await checkAndWriteChunk(buffer);
+    }
+
+    if (totalBytes === 0 || !fileStream) {
+      throw new Error("File tải về rỗng (0 bytes).");
+    }
+
+    fileStream.end();
+    await once(fileStream, "finish");
+    if (!fileStream.closed) {
+      await once(fileStream, "close").catch(() => {});
+    }
+    renameSync(tmpPath, targetPath);
+    return totalBytes;
+  } catch (err) {
+    await closeAndCleanup();
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
-export function extractMediaUrlFromMessage(message) {
+function isHttpVideoCandidate(val) {
+  if (typeof val !== "string") return false;
+  const trimmed = val.trim();
+  return /^https?:\/\/\S+$/i.test(trimmed) && !IMAGE_EXT_RE.test(trimmed);
+}
+
+function parseObjectOrJson(val) {
+  if (val && typeof val === "object") return val;
+  return safeJsonParse(val);
+}
+
+function pickFirstUrl(obj, keys, filterFn) {
+  if (!obj || typeof obj !== "object") return "";
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && filterFn(val)) {
+      return val.trim();
+    }
+  }
+  return "";
+}
+
+function positiveNum(val) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+export function extractVideoDetailsFromMessage(message) {
   if (!message || !message.data) return null;
   const d = message.data;
+  const q = d.quote && typeof d.quote === "object" ? d.quote : null;
+  const dContent = parseObjectOrJson(d.content);
+  const qContent = q ? parseObjectOrJson(q.content) : null;
 
-  for (const k of ["href", "url", "fileUrl", "file_url", "directUrl", "downloadUrl", "link"]) {
-    if (typeof d[k] === "string" && /^https?:\/\//i.test(d[k].trim())) {
-      return d[k].trim();
-    }
+  const objects = [
+    d,
+    dContent,
+    dContent && parseObjectOrJson(dContent.params),
+    parseObjectOrJson(d.params),
+    parseObjectOrJson(d.attach),
+    q,
+    qContent,
+    qContent && parseObjectOrJson(qContent.params),
+    q && parseObjectOrJson(q.attach),
+    q && parseObjectOrJson(q.params),
+  ].filter((item) => item && typeof item === "object");
+
+  let videoUrl = "";
+  for (const obj of objects) {
+    videoUrl = pickFirstUrl(obj, VIDEO_URL_KEYS, isHttpVideoCandidate);
+    if (videoUrl) break;
   }
 
-  if (d.content && typeof d.content === "object") {
-    for (const k of ["href", "url", "fileUrl", "file_url", "link", "hdUrl", "thumbUrl"]) {
-      if (typeof d.content[k] === "string" && /^https?:\/\//i.test(d.content[k].trim())) {
-        return d.content[k].trim();
-      }
-    }
-  }
-
-  if (typeof d.content === "string") {
+  if (!videoUrl && typeof d.content === "string") {
     const trimmed = d.content.trim();
-    if (/^https?:\/\/\S+/i.test(trimmed) && !trimmed.startsWith("/")) {
-      return trimmed;
-    }
-    if (trimmed.startsWith("{")) {
-      try {
-        const p = JSON.parse(trimmed);
-        for (const k of ["href", "url", "fileUrl", "file_url", "link"]) {
-          if (typeof p[k] === "string" && /^https?:\/\//i.test(p[k].trim())) return p[k].trim();
-        }
-      } catch {}
+    if (!trimmed.startsWith("/") && isHttpVideoCandidate(trimmed)) {
+      videoUrl = trimmed;
     }
   }
 
-  if (typeof d.params === "string" && d.params.trim().startsWith("{")) {
-    try {
-      const p = JSON.parse(d.params);
-      for (const k of ["href", "url", "fileUrl", "file_url", "downloadUrl"]) {
-        if (typeof p[k] === "string" && /^https?:\/\//i.test(p[k].trim())) return p[k].trim();
-      }
-    } catch {}
-  }
+  if (!videoUrl) return null;
 
-  if (d.quote) {
-    const q = d.quote;
-    for (const k of ["href", "url", "fileUrl", "file_url"]) {
-      if (typeof q[k] === "string" && /^https?:\/\//i.test(q[k].trim())) return q[k].trim();
+  let thumbnailUrl = "";
+  let duration;
+  let width;
+  let height;
+  for (const obj of objects) {
+    if (!thumbnailUrl) {
+      thumbnailUrl = pickFirstUrl(obj, THUMB_URL_KEYS, (v) => /^https?:\/\/\S+$/i.test(v.trim()));
     }
-    if (q.content && typeof q.content === "object") {
-      for (const k of ["href", "url", "fileUrl"]) {
-        if (typeof q.content[k] === "string" && /^https?:\/\//i.test(q.content[k].trim())) return q.content[k].trim();
-      }
-    }
-    if (typeof q.params === "string" && q.params.trim().startsWith("{")) {
-      try {
-        const qp = JSON.parse(q.params);
-        for (const k of ["href", "url", "fileUrl"]) {
-          if (typeof qp[k] === "string" && /^https?:\/\//i.test(qp[k].trim())) return qp[k].trim();
-        }
-      } catch {}
-    }
+    if (duration === undefined) duration = positiveNum(obj.duration);
+    if (width === undefined) width = positiveNum(obj.width);
+    if (height === undefined) height = positiveNum(obj.height);
   }
 
-  return null;
-}
-
-export function parseDurationMs(input, defaultMinutes = 30) {
-  if (!input || typeof input !== "string" || !input.trim()) {
-    return defaultMinutes * 60 * 1000;
-  }
-  const str = input.trim().toLowerCase();
-  const match = str.match(/^(\d+)\s*(s|m|min|phut|p|h|gio|g|d|ngay)?$/i);
-  if (!match) return defaultMinutes * 60 * 1000;
-  const num = Number.parseInt(match[1], 10);
-  const unit = match[2] || "m";
-  let ms = num * 60 * 1000;
-  if (unit === "s") ms = num * 1000;
-  else if (["m", "min", "phut", "p"].includes(unit)) ms = num * 60 * 1000;
-  else if (["h", "gio", "g"].includes(unit)) ms = num * 60 * 60 * 1000;
-  else if (["d", "ngay"].includes(unit)) ms = num * 24 * 60 * 60 * 1000;
-  if (ms < 60 * 1000) ms = 60 * 1000; // Tối thiểu 1 phút
-  if (ms > 30 * 24 * 60 * 60 * 1000) ms = 30 * 24 * 60 * 60 * 1000; // Tối đa 30 ngày
-  return ms;
-}
-
-export function formatDurationHuman(ms) {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const days = Math.floor(totalSec / 86400);
-  const hours = Math.floor((totalSec % 86400) / 3600);
-  const minutes = Math.floor((totalSec % 3600) / 60);
-  const seconds = totalSec % 60;
-  const parts = [];
-  if (days > 0) parts.push(`${days} ngày`);
-  if (hours > 0) parts.push(`${hours} giờ`);
-  if (minutes > 0) parts.push(`${minutes} phút`);
-  if (parts.length === 0 || seconds > 0) parts.push(`${seconds} giây`);
-  return parts.join(" ");
-}
-
-export function parseMuteCommand(message) {
-  const text = getCommandText(message);
-  if (!text) return null;
-  const mentions = message.data?.mentions;
-  let targetId = null;
-  let durationStr = "";
-
-  if (Array.isArray(mentions) && mentions.length === 1 && mentions[0].type !== 1) {
-    const mention = mentions[0];
-    const uid = String(mention.uid ?? "").trim();
-    if (/^\d{5,}$/.test(uid)) {
-      targetId = uid;
-      const afterMention = text.slice(Number(mention.pos) + Number(mention.len)).trim();
-      const parts = afterMention.split(/\s+/).filter(Boolean);
-      if (parts.length > 0) durationStr = parts[0];
-    }
-  }
-
-  if (!targetId) {
-    const parts = text.trim().split(/\s+/).filter(Boolean);
-    if (parts.length >= 2) {
-      const cleanUid = parts[1].replace(/^[<@!]+/, "").replace(/[>]+$/, "").trim();
-      if (/^\d{5,}$/.test(cleanUid)) {
-        targetId = cleanUid;
-        if (parts.length >= 3) durationStr = parts[2];
-      }
-    }
-  }
-
-  return targetId ? { targetId, durationStr } : null;
-}
-
-export function parseUserTarget(message, cmdNames = ["themuser", "adduser", "xoauser", "deluser"]) {
-  const text = getCommandText(message);
-  if (!text) return null;
-  const mentions = message.data?.mentions;
-  if (Array.isArray(mentions) && mentions.length === 1 && mentions[0].type !== 1) {
-    const uid = String(mentions[0].uid ?? "").trim();
-    if (/^\d{5,}$/.test(uid)) return uid;
-  }
-  const parts = text.trim().split(/\s+/);
-  if (parts.length >= 2) {
-    const target = parts[1].replace(/^[<@!]+/, "").replace(/[>]+$/, "").trim();
-    if (/^\d{5,}$/.test(target)) return target;
-  }
-  if (message.data?.quote) {
-    const quoteUid = String(message.data.quote.uidFrom || message.data.quote.fromId || message.data.quote.ownerId || "").trim();
-    if (/^\d{5,}$/.test(quoteUid)) return quoteUid;
-  }
-  return null;
+  return {
+    videoUrl,
+    ...(thumbnailUrl ? { thumbnailUrl } : {}),
+    ...(duration !== undefined ? { duration } : {}),
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
+  };
 }
 
 export function parseManualTarget(message, cmd = "kick") {
@@ -328,7 +382,7 @@ function combineCases(entries) {
   return { msg, mentions };
 }
 
-export function createModeration({ api, config, state, aiService, log = console }) {
+export function createModeration({ api, config, state, aiService, assetsDir, log = console }) {
   const ownId = String(api.getOwnId());
   const kicksInFlight = new Set();
   const windowHours = config.violationWindowHours ?? 24;
@@ -343,10 +397,6 @@ export function createModeration({ api, config, state, aiService, log = console 
     } catch (error) {
       log.error("Không gửi được phản hồi lệnh:", error.message);
     }
-  }
-
-  async function groupNotice(groupId, message) {
-    // Đã tắt hoàn toàn tin nhắn cảnh báo tự động vào nhóm để chống Zalo chặn nick bot vì spam.
   }
 
   async function notifyAdmins(item) {
@@ -378,7 +428,6 @@ export function createModeration({ api, config, state, aiService, log = console 
     await state.flush();
     log.info(`[ĐẾM VI PHẠM ÂM THẦM] nhóm=${groupId} người_gửi=${userId} lượt=${recorded.count}/${maxViolations} trong ${windowHours} giờ`);
 
-    // Chế độ hoàn toàn âm thầm: KHÔNG gửi bất kỳ tin cảnh báo nào vào nhóm hay DM riêng cho QTV
     if (recorded.count >= maxViolations) {
       if (autoKick) {
         try {
@@ -434,6 +483,72 @@ export function createModeration({ api, config, state, aiService, log = console 
     }
   }
 
+  function resolveTargetGroupId(message, text) {
+    if (message.type === ThreadType.Group) {
+      return String(message.threadId);
+    }
+    const parts = text.split(/\s+/);
+    if (parts[1] && /^\d+$/.test(parts[1].trim())) {
+      return parts[1].trim();
+    }
+    if (config.groupIds.length === 1) {
+      return config.groupIds[0];
+    }
+    return null;
+  }
+
+  function resolveVideoTargetPath() {
+    if (process.env.STATE_DIR) {
+      return resolve(process.env.STATE_DIR, "locket-video.mp4");
+    }
+    return resolve(assetsDir || resolve(process.cwd(), "assets"), "locket-video.mp4");
+  }
+
+  async function sendLocketVideo(message) {
+    const videoMode = state?.getVideoMode?.() || "file";
+    const videoPath = state?.getVideoPath?.(assetsDir);
+
+    if (videoMode !== "url" && videoPath && existsSync(videoPath)) {
+      try {
+        await api.sendMessage({
+          msg: "🎬 Video hướng dẫn Locket Gold:",
+          attachments: [videoPath],
+        }, message.threadId, message.type);
+        return true;
+      } catch (err) {
+        log.warn?.("[LOCKET GOLD] Gửi file video thất bại, thử fallback:", err.message);
+      }
+    }
+
+    const meta = state?.getVideoMeta?.();
+    const hasZaloVideoUrl = meta?.source === "zalo"
+      && typeof meta?.videoUrl === "string"
+      && /^https?:\/\/\S+$/i.test(meta.videoUrl.trim());
+    if (hasZaloVideoUrl && typeof api.sendVideo === "function") {
+      try {
+        await api.sendVideo({
+          msg: "🎬 Video hướng dẫn Locket Gold:",
+          videoUrl: meta.videoUrl.trim(),
+          thumbnailUrl: meta.thumbnailUrl || meta.videoUrl.trim(),
+          duration: meta.duration,
+          width: meta.width,
+          height: meta.height,
+        }, message.threadId, message.type);
+        return true;
+      } catch (err) {
+        log.warn?.("[LOCKET GOLD] Gửi api.sendVideo thất bại, chuyển sang gửi link:", err.message);
+      }
+    }
+
+    const videoUrl = state?.getVideoUrl?.() || `${getPublicBaseUrl()}/download/video`;
+    if (videoUrl) {
+      await reply(message, `🎬 Video hướng dẫn Locket Gold:\n👉 ${videoUrl}`);
+    } else {
+      await reply(message, "❌ Hiện chưa có video hướng dẫn Locket Gold.");
+    }
+    return true;
+  }
+
   async function handleCommand(message) {
     const text = getCommandText(message);
     const mentions = message.data?.mentions;
@@ -442,99 +557,36 @@ export function createModeration({ api, config, state, aiService, log = console 
     const isOperator = senderId === ownId || (Array.isArray(config.trustedUserIds) && config.trustedUserIds.includes(senderId));
     const groupId = isGroup ? String(message.threadId) : "";
 
-    // Kiểm tra nhóm có active không (Chống kích hoạt bot bừa bãi ở nhóm lạ):
     const isConfiguredGroup = isGroup && config.groupIds.includes(groupId);
     const isGroupActive = !isGroup || isConfiguredGroup || Boolean(state?.isGroupActive?.(groupId, config.groupIds));
     const isGroupDisabled = isGroup && Boolean(state?.isGroupDisabled?.(groupId));
 
-    // 1. Nhóm chưa được kích hoạt: chỉ Operator mới được tương tác (ví dụ để /batbot kích hoạt).
-    // Toàn bộ thành viên thường và QTV nhóm lạ: bot hoàn toàn im lặng!
+    // 1. Nhóm chưa được kích hoạt: chỉ Operator mới được tương tác (ví dụ /batbot)
     if (isGroup && !isGroupActive && !isOperator) {
       return false;
     }
 
-    // 2. Nhóm bị tạm tắt (/tatbot): chỉ cho phép lệnh bật lại hoặc xem trạng thái (/status, /help);
-    // các lệnh khác (gọi AI, lọc link, kick) bị im lặng hoàn toàn.
+    // 2. Nhóm bị tạm tắt (/tatbot): chỉ cho phép batbot, status, help
     if (isGroup && isGroupDisabled && !isOperator) {
       const matchedCmd = text ? text.match(COMMAND_RE) : null;
       const cmdName = matchedCmd ? matchedCmd[1].toLowerCase() : "";
-      if (!["batbot", "onbot", "resume", "status", "botinfo", "help"].includes(cmdName)) {
+      if (!["batbot", "status", "help"].includes(cmdName)) {
         return false;
       }
     }
 
-    // 0. Khách hàng đăng ký Locket Gold (/locketgold, locketgold, /locket, locket)
+    // 3. Trigger Locket Gold: nhả video hướng dẫn trực tiếp
     const trimmedText = typeof text === "string" ? text.trim() : "";
-    const isLocketCustomer = /^\/?(locketgold|locket|locket\s*gold)$/i.test(trimmedText);
-    if (isLocketCustomer) {
-      const senderName = message.data?.dName || message.data?.displayName || "Khách hàng";
-      const orderResult = state?.createLocketOrder?.({
-        uid: senderId,
-        name: senderName,
-        threadId: message.threadId,
-        type: message.type,
-      });
-      await state?.flush?.();
-
-      let replyMsg = "";
-      if (orderResult && !orderResult.isNew && orderResult.order?.status === "approved") {
-        replyMsg = `💛 CHÀO BẠN! TÀI KHOẢN CỦA BẠN ĐÃ ĐƯỢC DUYỆT LOCKET GOLD TRƯỚC ĐÓ 💛\n\n` +
-          `👉 Mã UID Zalo của bạn: ${senderId}\n\n` +
-          `📩 Bot sẽ gửi lại link cấu hình và video hướng dẫn qua tin nhắn riêng (DM) cho bạn ngay bây giờ nhé!`;
-        const modelUrl = state?.getModelUrl?.() || "https://zalo-link-guard-1.onrender.com/download/model";
-        const videoUrl = state?.getVideoUrl?.() || "https://zalo-link-guard-1.onrender.com/download/video";
-        const videoPath = state?.getVideoPath?.();
-        const customerMsg = `💛 ĐÂY LÀ LINK CẤU HÌNH VÀ VIDEO HƯỚNG DẪN CỦA BẠN: 💛\n\n` +
-          `🔗 Link cấu hình (Model / Config):\n👉 ${modelUrl}\n` +
-          `(📌 Bạn chỉ cần bấm SAO CHÉP link cấu hình ở trên, không cần tải về máy nhé!)\n\n` +
-          `🎬 Bạn mở video lên rồi làm theo từng bước là được nhé!\n\n` +
-          `✨ Chúc bạn có trải nghiệm tuyệt vời! Nếu cần hỗ trợ thêm, hãy nhắn tin trực tiếp cho Shop nhé!`;
-
-        let dmSent = false;
-        if (videoPath && existsSync(videoPath)) {
-          try {
-            await api.sendMessage({ msg: customerMsg, attachments: [videoPath] }, senderId, ThreadType.User);
-            dmSent = true;
-          } catch (e) {
-            log.warn?.("[LOCKET GOLD] Gửi kèm file video thất bại, chuyển sang link:", e.message);
-          }
-        }
-        if (!dmSent) {
-          try {
-            const fullMsg = `${customerMsg}\n\n▶️ Link xem video online:\n👉 ${videoUrl}`;
-            await api.sendMessage(fullMsg, senderId, ThreadType.User);
-          } catch (dmErr) {
-            log.warn?.("Không gửi được lại video Locket qua DM:", dmErr.message);
-          }
-        }
-      } else {
-        replyMsg = `✨ CHÀO BẠN! CẢM ƠN BẠN ĐÃ ĐĂNG KÝ DỊCH VỤ LOCKET GOLD ✨\n\n` +
-          `👉 Mã UID Zalo của bạn là: ${senderId}\n\n` +
-          `📌 HƯỚNG DẪN TIẾP THEO:\n` +
-          `1. Hãy copy mã UID ở trên gửi cho Shop/Admin để được duyệt đơn nhé!\n` +
-          `2. Ngay sau khi Shop duyệt, bot sẽ TỰ ĐỘNG gửi link cấu hình (để sao chép) và video hướng dẫn chi tiết qua tin nhắn riêng cho bạn.\n\n` +
-          `⏳ Yêu cầu của bạn đã được ghi nhận vào hệ thống chờ duyệt. Chúc bạn một ngày tốt lành!`;
-      }
-      await reply(message, replyMsg);
-      return true;
+    if (/^\/?(?:locket\s*gold|locketgold)$/i.test(trimmedText) || /^\/locket$/i.test(trimmedText)) {
+      return sendLocketVideo(message);
     }
 
-    const isStrictOnly = isGroup && Boolean(state?.isStrictAdminOnly?.(groupId));
-    const isGroupAdminOnly = isGroup && Boolean(config.adminOnly || state?.isAdminOnly?.(groupId) || isStrictOnly);
-
-    async function canUseBot(uId) {
-      if (isOperator) return { allowed: true };
-      if (state?.isUserAllowed?.(uId)) return { allowed: true };
-      if (isStrictOnly) {
-        // Khóa QTV tuyệt đối: Bỏ qua quyền QTV Zalo, chỉ danh sách cấp quyền mới được dùng
-        return { allowed: false, reason: "strict" };
+    async function canUseAiInGroup(uId) {
+      if (isOperator) return true;
+      if (isGroup && config.adminOnly) {
+        return checkIsAdmin(groupId, uId);
       }
-      if (isGroupAdminOnly) {
-        const isUserAdmin = await checkIsAdmin(groupId, uId);
-        if (isUserAdmin) return { allowed: true };
-        return { allowed: false, reason: "adminOnly" };
-      }
-      return { allowed: true };
+      return true;
     }
 
     const isBotTagged = isGroup && Array.isArray(mentions) && mentions.some((m) => String(m.uid) === ownId);
@@ -542,15 +594,10 @@ export function createModeration({ api, config, state, aiService, log = console 
     // Không kích hoạt AI tag nếu là tin do bot tự gửi (tránh bot tự trả lời bot)
     if (message.isSelf && isBotTagged) return false;
 
-    // 1. Tag @Bot trong nhóm để trò chuyện AI
+    // 4. Tag @Bot trong nhóm để trò chuyện AI
     if (aiService && isBotTagged) {
-      const check = await canUseBot(senderId);
-      if (!check.allowed) {
-        if (check.reason === "strict") {
-          await reply(message, "🔒 Nhóm hiện đang bật chế độ KHÓA QUYỀN QTV TUYỆT ĐỐI. Kể cả Quản trị viên nhóm cũng không thể dùng bot cho đến khi được Chủ bot cấp quyền qua lệnh /themuser.");
-        } else {
-          await reply(message, "🔒 Nhóm hiện đang bật chế độ CHỈ QUẢN TRỊ VIÊN mới được trò chuyện với bot.");
-        }
+      if (!await canUseAiInGroup(senderId)) {
+        await reply(message, "🔒 Nhóm hiện đang bật chế độ CHỈ QUẢN TRỊ VIÊN mới được trò chuyện với bot.");
         return true;
       }
       let prompt = typeof text === "string" ? text : "";
@@ -576,7 +623,7 @@ export function createModeration({ api, config, state, aiService, log = console 
       return true;
     }
 
-    // 2. Nhắn tin riêng (DM) với Bot (tự động hỏi AI) - CHỈ MỞ CHO TÀI KHOẢN ĐIỀU HÀNH
+    // 5. Nhắn tin riêng (DM) với Bot - chỉ mở cho aiDmUserIds / trustedUserIds
     if (aiService && !isGroup && typeof text === "string" && text.trim() && !text.trim().startsWith("/")) {
       const allowedDmUsers = Array.isArray(config.aiDmUserIds) && config.aiDmUserIds.length > 0
         ? config.aiDmUserIds
@@ -604,13 +651,7 @@ export function createModeration({ api, config, state, aiService, log = console 
     const command = matched[1].toLowerCase();
     log.info(`[LỆNH NHẬN ĐƯỢC] Lệnh="/${command}" | Nhóm=${message.threadId} | Người_gửi=${senderId} | isSelf=${Boolean(message.isSelf)}`);
 
-    if (command === "myid") {
-      await reply(message, `UID Zalo của bạn là: ${senderId}`);
-      return true;
-    }
-
     if (command === "kick") {
-      const groupId = String(message.threadId);
       const targetId = parseManualKickTarget(message);
       if (!config.groupIds.includes(groupId) || !targetId) {
         await reply(message, "Cú pháp: /kick @một_người (tag đúng một thành viên trong nhóm được bot quản lý).");
@@ -649,17 +690,17 @@ export function createModeration({ api, config, state, aiService, log = console 
     }
 
     if (command === "vipham") {
-      const inOriginalGroup = message.type === ThreadType.Group && config.groupIds.includes(String(message.threadId));
-      const groupsToCheck = inOriginalGroup ? [String(message.threadId)] : config.groupIds;
+      const inOriginalGroup = isGroup && config.groupIds.includes(groupId);
+      const groupsToCheck = inOriginalGroup ? [groupId] : config.groupIds;
       const authorized = new Map();
       let failedChecks = 0;
-      for (const groupId of groupsToCheck) {
+      for (const gid of groupsToCheck) {
         try {
-          const info = await groupInfo(groupId);
-          if (isAdmin(info, senderId)) authorized.set(groupId, info);
+          const info = await groupInfo(gid);
+          if (isAdmin(info, senderId)) authorized.set(gid, info);
         } catch (error) {
           failedChecks++;
-          log.error(`Không kiểm tra được quyền QTV của nhóm ${groupId} khi liệt kê vi phạm:`, error);
+          log.error(`Không kiểm tra được quyền QTV của nhóm ${gid} khi liệt kê vi phạm:`, error);
         }
       }
       if (!authorized.size) {
@@ -692,9 +733,8 @@ export function createModeration({ api, config, state, aiService, log = console 
       return true;
     }
 
-    if (command === "tha" || command === "xoavipham") {
-      const groupId = String(message.threadId);
-      const targetId = parseManualTarget(message, "tha") || parseManualTarget(message, "xoavipham");
+    if (command === "tha") {
+      const targetId = parseManualTarget(message, "tha");
       if (!config.groupIds.includes(groupId) || !targetId) {
         await reply(message, "Cú pháp: /tha @thành_viên (tag đúng một người trong nhóm để xóa lịch sử vi phạm).");
         return true;
@@ -711,25 +751,13 @@ export function createModeration({ api, config, state, aiService, log = console 
       return true;
     }
 
-    if (["tatbot", "offbot", "pause"].includes(command)) {
-      let targetGroupId = String(message.threadId);
-      const isGroup = message.type === ThreadType.Group;
-      if (!isGroup) {
-        const parts = text.split(/\s+/);
-        if (parts[1] && /^\d+$/.test(parts[1].trim())) {
-          targetGroupId = parts[1].trim();
-        } else if (config.groupIds.length === 1) {
-          targetGroupId = config.groupIds[0];
-        } else {
-          await reply(message, "Cú pháp trong tin nhắn riêng: /tatbot <Mã_Nhóm>");
-          return true;
-        }
+    if (command === "tatbot") {
+      const targetGroupId = resolveTargetGroupId(message, text);
+      if (!targetGroupId) {
+        await reply(message, "Cú pháp trong tin nhắn riêng: /tatbot <Mã_Nhóm>");
+        return true;
       }
-
       try {
-        if (isStrictOnly && !isOperator && !state?.isUserAllowed?.(senderId)) {
-          throw new Error("Nhóm đang bật KHÓA QUYỀN QTV TUYỆT ĐỐI. Chỉ Chủ sở hữu hoặc người trong danh sách cấp quyền mới có thể tắt bot.");
-        }
         if (!isOperator) {
           const info = await groupInfo(targetGroupId);
           if (!isAdmin(info, senderId)) throw new Error("Chỉ QTV nhóm mới có quyền tắt bot.");
@@ -743,25 +771,13 @@ export function createModeration({ api, config, state, aiService, log = console 
       return true;
     }
 
-    if (["batbot", "onbot", "resume"].includes(command)) {
-      let targetGroupId = String(message.threadId);
-      const isGroup = message.type === ThreadType.Group;
-      if (!isGroup) {
-        const parts = text.split(/\s+/);
-        if (parts[1] && /^\d+$/.test(parts[1].trim())) {
-          targetGroupId = parts[1].trim();
-        } else if (config.groupIds.length === 1) {
-          targetGroupId = config.groupIds[0];
-        } else {
-          await reply(message, "Cú pháp trong tin nhắn riêng: /batbot <Mã_Nhóm>");
-          return true;
-        }
+    if (command === "batbot") {
+      const targetGroupId = resolveTargetGroupId(message, text);
+      if (!targetGroupId) {
+        await reply(message, "Cú pháp trong tin nhắn riêng: /batbot <Mã_Nhóm>");
+        return true;
       }
-
       try {
-        if (isStrictOnly && !isOperator && !state?.isUserAllowed?.(senderId)) {
-          throw new Error("Nhóm đang bật KHÓA QUYỀN QTV TUYỆT ĐỐI. Chỉ Chủ sở hữu hoặc người trong danh sách cấp quyền mới có thể bật bot.");
-        }
         if (!isOperator) {
           const info = await groupInfo(targetGroupId);
           if (!isAdmin(info, senderId)) throw new Error("Chỉ QTV nhóm mới có quyền bật bot.");
@@ -779,309 +795,7 @@ export function createModeration({ api, config, state, aiService, log = console 
       return true;
     }
 
-    if (["chiqtv", "qtvonly", "adminonly", "khoachat", "lockchat", "mochat", "unlockchat"].includes(command)) {
-      let targetGroupId = String(message.threadId);
-      const isGroup = message.type === ThreadType.Group;
-      const parts = text.split(/\s+/);
-      let action = "";
-
-      if (!isGroup) {
-        if (parts[1] && /^\d+$/.test(parts[1].trim())) {
-          targetGroupId = parts[1].trim();
-          action = (parts[2] || "").toLowerCase();
-        } else if (config.groupIds.length === 1) {
-          targetGroupId = config.groupIds[0];
-          action = (parts[1] || "").toLowerCase();
-        } else {
-          await reply(message, "Cú pháp trong tin nhắn riêng: /khoachat <Mã_Nhóm> [on/off] hoặc /chiqtv <Mã_Nhóm> [on/off]");
-          return true;
-        }
-      } else {
-        action = (parts[1] || "").toLowerCase();
-      }
-
-      if (["mochat", "unlockchat"].includes(command)) {
-        action = "off";
-      } else if (["khoachat", "lockchat"].includes(command) && !action) {
-        action = "on";
-      }
-
-      try {
-        const isOperator = senderId === ownId || (Array.isArray(config.trustedUserIds) && config.trustedUserIds.includes(senderId));
-        let info = null;
-        try {
-          info = await groupInfo(targetGroupId);
-        } catch (err) {
-          log.warn?.(`[GROUP INFO] Không lấy được thông tin nhóm ${targetGroupId}:`, err.message);
-        }
-
-        if (!isOperator) {
-          if (!info || !isAdmin(info, senderId)) {
-            throw new Error("Chỉ Trưởng nhóm/Phó nhóm (QTV) mới có quyền dùng lệnh này.");
-          }
-        }
-
-        const currentlyEnabled = Boolean(config.adminOnly || state?.isAdminOnly?.(targetGroupId));
-        let nextState = !currentlyEnabled;
-        if (["on", "bat", "enable", "1", "khoa"].includes(action)) nextState = true;
-        if (["off", "tat", "disable", "0", "mo"].includes(action)) nextState = false;
-
-        state.setAdminOnly(targetGroupId, nextState);
-        await state.flush();
-
-        // Thử cập nhật cài đặt khóa chat của Zalo (lockSendMsg)
-        let zaloSettingChanged = false;
-        if (typeof api.updateGroupSettings === "function") {
-          try {
-            const currentSetting = info?.setting || {};
-            await api.updateGroupSettings({
-              blockName: Boolean(currentSetting.blockName),
-              signAdminMsg: Boolean(currentSetting.signAdminMsg),
-              setTopicOnly: Boolean(currentSetting.setTopicOnly),
-              enableMsgHistory: Boolean(currentSetting.enableMsgHistory),
-              joinAppr: Boolean(currentSetting.joinAppr),
-              lockCreatePost: Boolean(currentSetting.lockCreatePost),
-              lockCreatePoll: Boolean(currentSetting.lockCreatePoll),
-              lockViewMember: Boolean(currentSetting.lockViewMember),
-              lockSendMsg: nextState,
-            }, targetGroupId);
-            zaloSettingChanged = true;
-            log.info?.(`[ZALO SETTING] Đã cập nhật lockSendMsg=${nextState} cho nhóm ${targetGroupId}`);
-          } catch (zErr) {
-            log.warn?.(`[ZALO SETTING] Không thể đổi lockSendMsg trên Zalo cho nhóm ${targetGroupId}:`, zErr.message || String(zErr));
-          }
-        }
-
-        if (nextState) {
-          if (zaloSettingChanged) {
-            await reply(message, `🔒 ĐÃ KHÓA CHAT NHÓM THÀNH CÔNG!\n👉 Đã bật cài đặt Zalo: Chỉ Trưởng/Phó nhóm mới được gửi tin nhắn vào nhóm.\n👉 Đồng thời bot chỉ nhận lệnh từ Quản trị viên (thành viên thường bị khóa chat và không thể gọi bot).`);
-          } else {
-            await reply(message, `🔒 ĐÃ BẬT CHẾ ĐỘ CHỈ QUẢN TRỊ VIÊN cho nhóm ${targetGroupId}.\n👉 Từ bây giờ, CHỈ Trưởng nhóm và Phó nhóm mới có thể nhắn tin / gọi AI / ra lệnh cho bot.\n(Lưu ý: Để khóa toàn bộ khung chat Zalo của thành viên thường, hãy cấp quyền Trưởng nhóm cho bot hoặc bật trong Cài đặt nhóm Zalo).`);
-          }
-        } else {
-          if (zaloSettingChanged) {
-            await reply(message, `🌐 ĐÃ MỞ CHAT NHÓM THÀNH CÔNG!\n👉 Khung chat Zalo đã mở lại cho tất cả thành viên trong nhóm.\n👉 Tất cả thành viên đều có thể gửi tin nhắn và trò chuyện với bot (/ai hoặc tag @bot).`);
-          } else {
-            await reply(message, `🌐 ĐÃ TẮT CHẾ ĐỘ CHỈ QUẢN TRỊ VIÊN cho nhóm ${targetGroupId}.\n👉 Tất cả thành viên trong nhóm đều có thể trò chuyện với bot (/ai hoặc tag @bot).`);
-          }
-        }
-      } catch (error) {
-        log.error?.(`[LỖI LỆNH ${command}]`, error.message);
-        await reply(message, `Không thay đổi được chế độ: ${error.message}`);
-      }
-      return true;
-    }
-
-    if (["khoaqtv", "lockqtv", "strictqtv"].includes(command)) {
-      let targetGroupId = String(message.threadId);
-      const parts = text.split(/\s+/);
-      let action = "";
-      if (!isGroup) {
-        if (parts[1] && /^\d+$/.test(parts[1].trim())) {
-          targetGroupId = parts[1].trim();
-          action = (parts[2] || "").toLowerCase();
-        } else if (config.groupIds.length === 1) {
-          targetGroupId = config.groupIds[0];
-          action = (parts[1] || "").toLowerCase();
-        } else {
-          await reply(message, "Cú pháp trong tin nhắn riêng: /khoaqtv <Mã_Nhóm> [on/off]");
-          return true;
-        }
-      } else {
-        action = (parts[1] || "").toLowerCase();
-      }
-
-      if (!isOperator) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền bật/tắt chế độ Khóa quyền QTV.");
-        return true;
-      }
-
-      const currentlyStrict = Boolean(state?.isStrictAdminOnly?.(targetGroupId));
-      let nextState = !currentlyStrict;
-      if (["on", "bat", "enable", "1", "khoa"].includes(action)) nextState = true;
-      if (["off", "tat", "disable", "0", "mo"].includes(action)) nextState = false;
-
-      state.setStrictAdminOnly(targetGroupId, nextState);
-      if (nextState) state.setAdminOnly(targetGroupId, true);
-      await state.flush();
-
-      if (nextState) {
-        await reply(message, `🔒 ĐÃ BẬT KHÓA QUYỀN QTV TUYỆT ĐỐI cho nhóm ${targetGroupId}!\n👉 Toàn bộ Quản trị viên nhóm Zalo và các Bot khác sẽ KHÔNG THỂ gọi bot hay ra bất kỳ lệnh nào.\n👉 CHỈ DUY NHẤT Chủ sở hữu bot và những ai được thêm vào danh sách qua lệnh /themuser mới được dùng bot.`);
-      } else {
-        await reply(message, `🌐 ĐÃ TẮT KHÓA QUYỀN QTV TUYỆT ĐỐI cho nhóm ${targetGroupId}.\n👉 Quản trị viên nhóm Zalo đã có thể sử dụng lại các lệnh quản lý thông thường.`);
-      }
-      return true;
-    }
-
-    if (["themuser", "adduser", "thembotuser"].includes(command)) {
-      if (!isOperator) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền thêm người vào danh sách sử dụng bot.");
-        return true;
-      }
-      const targetId = parseUserTarget(message, ["themuser", "adduser", "thembotuser"]);
-      if (!targetId) {
-        await reply(message, "💡 Cú pháp: /themuser @tag hoặc /themuser <UID>\nVí dụ: /themuser 6314752836073016389");
-        return true;
-      }
-      const added = state.addAllowedUser(targetId);
-      await state.flush();
-      if (added) {
-        await reply(message, `✅ ĐÃ CẤP QUYỀN THÀNH CÔNG: Người dùng ${targetId} đã được thêm vào danh sách được phép sử dụng bot!`);
-      } else {
-        await reply(message, `ℹ️ Người dùng ${targetId} đã có sẵn trong danh sách cấp quyền rồi.`);
-      }
-      return true;
-    }
-
-    if (["xoauser", "deluser", "xoabotuser", "removeuser"].includes(command)) {
-      if (!isOperator) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền xóa người khỏi danh sách sử dụng bot.");
-        return true;
-      }
-      const targetId = parseUserTarget(message, ["xoauser", "deluser", "xoabotuser", "removeuser"]);
-      if (!targetId) {
-        await reply(message, "💡 Cú pháp: /xoauser @tag hoặc /xoauser <UID>\nVí dụ: /xoauser 6314752836073016389");
-        return true;
-      }
-      const removed = state.removeAllowedUser(targetId);
-      await state.flush();
-      if (removed) {
-        await reply(message, `🗑️ ĐÃ THU HỒI QUYỀN: Người dùng ${targetId} đã bị xóa khỏi danh sách sử dụng bot.`);
-      } else {
-        await reply(message, `ℹ️ Người dùng ${targetId} không có trong danh sách cấp quyền.`);
-      }
-      return true;
-    }
-
-    if (["dsuser", "listuser", "userlist"].includes(command)) {
-      if (!isOperator) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền xem danh sách người dùng được cấp quyền.");
-        return true;
-      }
-      const users = state.getAllowedUsers();
-      if (!users.length) {
-        await reply(message, `📋 DANH SÁCH NGƯỜI DÙNG ĐƯỢC CẤP QUYỀN: Hiện chưa có tài khoản nào được thêm.\n👉 Dùng lệnh: /themuser @tag hoặc /themuser <UID> để cấp quyền.`);
-      } else {
-        const listText = users.map((u, i) => `${i + 1}. UID: ${u}`).join("\n");
-        await reply(message, `📋 DANH SÁCH NGƯỜI DÙNG ĐƯỢC CẤP QUYỀN (${users.length}):\n${listText}\n\n👉 Dùng /xoauser <UID> để thu hồi quyền.`);
-      }
-      return true;
-    }
-
-    if (["mute", "camchat"].includes(command)) {
-      const groupId = String(message.threadId);
-      if (!isGroup) {
-        await reply(message, "Lệnh /mute chỉ có thể sử dụng trong nhóm Zalo.");
-        return true;
-      }
-      const parsed = parseMuteCommand(message);
-      if (!parsed) {
-        await reply(message, "💡 Cú pháp: /mute @thành_viên [thời_gian]\nVí dụ:\n- /mute @tên 15m (cấm 15 phút)\n- /mute @tên 1h (cấm 1 tiếng)\n- /mute @tên (mặc định cấm 30 phút)");
-        return true;
-      }
-      const { targetId, durationStr } = parsed;
-      try {
-        if (isStrictOnly && !isOperator && !state?.isUserAllowed?.(senderId)) {
-          throw new Error("Nhóm đang bật KHÓA QUYỀN QTV TUYỆT ĐỐI. Chỉ Chủ sở hữu hoặc người trong danh sách cấp quyền mới được cấm chat.");
-        }
-        const info = await groupInfo(groupId);
-        if (!isOperator && !state?.isUserAllowed?.(senderId)) {
-          if (!isAdmin(info, senderId)) throw new Error("Chỉ Quản trị viên nhóm mới có quyền dùng lệnh cấm chat.");
-        }
-        if (targetId === ownId) {
-          throw new Error("Không thể cấm chat tài khoản bot.");
-        }
-        if (targetId === senderId) {
-          throw new Error("Bạn không thể tự cấm chat chính mình.");
-        }
-        if (config.trustedUserIds?.includes(targetId)) {
-          throw new Error("Không thể cấm chat Chủ sở hữu bot.");
-        }
-        if (isAdmin(info, targetId)) {
-          throw new Error("Không thể cấm chat Quản trị viên (Trưởng/Phó nhóm).");
-        }
-
-        const durationMs = parseDurationMs(durationStr, 30);
-        state.muteMember({
-          groupId,
-          userId: targetId,
-          mutedBy: senderId,
-          durationMs,
-        });
-        await state.flush();
-        const durationText = formatDurationHuman(durationMs);
-        await reply(message, `🔇 ĐÃ CẤM CHAT (MUTE) THÀNH CÔNG!\n👉 Thành viên: ${targetId}\n⏱️ Thời hạn: ${durationText}\n🛡️ Trong thời gian này, mọi tin nhắn của thành viên sẽ bị bot tự động xóa tức thì.`);
-      } catch (error) {
-        await reply(message, `Không thực hiện được: ${error.message}`);
-      }
-      return true;
-    }
-
-    if (["unmute", "mopchat", "bomute"].includes(command)) {
-      const groupId = String(message.threadId);
-      if (!isGroup) {
-        await reply(message, "Lệnh /unmute chỉ có thể sử dụng trong nhóm Zalo.");
-        return true;
-      }
-      const parsed = parseMuteCommand(message);
-      if (!parsed) {
-        await reply(message, "💡 Cú pháp: /unmute @thành_viên hoặc /unmute <UID>");
-        return true;
-      }
-      const { targetId } = parsed;
-      try {
-        if (isStrictOnly && !isOperator && !state?.isUserAllowed?.(senderId)) {
-          throw new Error("Nhóm đang bật KHÓA QUYỀN QTV TUYỆT ĐỐI. Chỉ Chủ sở hữu hoặc người trong danh sách cấp quyền mới được gỡ cấm chat.");
-        }
-        if (!isOperator && !state?.isUserAllowed?.(senderId)) {
-          const info = await groupInfo(groupId);
-          if (!isAdmin(info, senderId)) throw new Error("Chỉ Quản trị viên nhóm mới có quyền gỡ cấm chat.");
-        }
-        const removed = state.unmuteMember(groupId, targetId);
-        await state.flush();
-        if (removed) {
-          await reply(message, `🔊 ĐÃ MỞ CHAT (UNMUTE) THÀNH CÔNG!\n👉 Thành viên ${targetId} đã được mở quyền gửi tin nhắn trong nhóm.`);
-        } else {
-          await reply(message, `ℹ️ Thành viên ${targetId} hiện không nằm trong danh sách bị cấm chat.`);
-        }
-      } catch (error) {
-        await reply(message, `Không thực hiện được: ${error.message}`);
-      }
-      return true;
-    }
-
-    if (["dsmute", "listmute", "dsbicam"].includes(command)) {
-      const groupId = String(message.threadId);
-      if (!isGroup) {
-        await reply(message, "Lệnh /dsmute chỉ có thể sử dụng trong nhóm Zalo.");
-        return true;
-      }
-      try {
-        if (isStrictOnly && !isOperator && !state?.isUserAllowed?.(senderId)) {
-          throw new Error("Nhóm đang bật KHÓA QUYỀN QTV TUYỆT ĐỐI. Chỉ Chủ sở hữu hoặc người trong danh sách cấp quyền mới được xem.");
-        }
-        if (!isOperator && !state?.isUserAllowed?.(senderId)) {
-          const info = await groupInfo(groupId);
-          if (!isAdmin(info, senderId)) throw new Error("Chỉ Quản trị viên nhóm mới có quyền xem danh sách cấm chat.");
-        }
-        const mutedList = state.getMutedMembers(groupId);
-        if (!mutedList.length) {
-          await reply(message, "📋 Hiện tại nhóm không có thành viên nào đang bị cấm chat (mute).");
-        } else {
-          const now = Date.now();
-          const itemsText = mutedList.map((m, idx) => {
-            const remainMs = Math.max(0, m.expiresAt - now);
-            return `${idx + 1}. UID: ${m.userId} | Còn lại: ${formatDurationHuman(remainMs)}`;
-          }).join("\n");
-          await reply(message, `📋 DANH SÁCH THÀNH VIÊN ĐANG BỊ CẤM CHAT (${mutedList.length}):\n${itemsText}\n\n👉 Dùng /unmute @tag để gỡ cấm chat sớm.`);
-        }
-      } catch (error) {
-        await reply(message, `Không thực hiện được: ${error.message}`);
-      }
-      return true;
-    }
-
-    if (["ai", "ask", "chat", "gemini"].includes(command)) {
+    if (command === "ai") {
       const prompt = text.replace(COMMAND_RE, "").trim();
       if (!prompt) {
         await reply(message, "💡 Cú pháp: /ai <câu hỏi của bạn>\nVí dụ: /ai giải thích hiện tượng nhật thực");
@@ -1091,20 +805,10 @@ export function createModeration({ api, config, state, aiService, log = console 
         await reply(message, "🤖 Module AI chưa được khởi tạo trên hệ thống.");
         return true;
       }
-
-      if (isGroup) {
-        const check = await canUseBot(senderId);
-        if (!check.allowed) {
-          if (check.reason === "strict") {
-            await reply(message, "🔒 Nhóm hiện đang bật chế độ KHÓA QUYỀN QTV TUYỆT ĐỐI. Kể cả Quản trị viên nhóm cũng không thể dùng bot cho đến khi được Chủ bot cấp quyền qua lệnh /themuser.");
-          } else {
-            await reply(message, "🔒 Nhóm hiện đang bật chế độ CHỈ QUẢN TRỊ VIÊN mới được trò chuyện với bot.");
-          }
-          return true;
-        }
+      if (isGroup && !await canUseAiInGroup(senderId)) {
+        await reply(message, "🔒 Nhóm hiện đang bật chế độ CHỈ QUẢN TRỊ VIÊN mới được trò chuyện với bot.");
+        return true;
       }
-
-      // Nếu nhắn tin riêng (DM), chỉ cho phép tài khoản điều hành
       if (!isGroup) {
         const allowedDmUsers = Array.isArray(config.aiDmUserIds) && config.aiDmUserIds.length > 0
           ? config.aiDmUserIds
@@ -1125,354 +829,120 @@ export function createModeration({ api, config, state, aiService, log = console 
       return true;
     }
 
-    if (command === "duyetlocket") {
-      if (!isOperator && !state?.isUserAllowed?.(senderId)) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền duyệt đơn Locket Gold.");
-        return true;
-      }
-      const targetId = parseUserTarget(message, ["duyetlocket"]);
-      if (!targetId) {
-        await reply(message, "💡 Cú pháp: /duyetlocket <UID> hoặc /duyetlocket @tag\nVí dụ: /duyetlocket 6314752836073016389\n👉 Dùng /dslocket để xem danh sách khách đang chờ.");
-        return true;
-      }
-      state.approveLocketOrder(targetId, senderId);
-      await state.flush();
-
-      const modelUrl = state.getModelUrl ? state.getModelUrl() : "https://zalo-link-guard-1.onrender.com/download/model";
-      const videoUrl = state.getVideoUrl ? state.getVideoUrl() : "https://zalo-link-guard-1.onrender.com/download/video";
-      const videoPath = state.getVideoPath ? state.getVideoPath() : null;
-
-      const customerMsg = `💛 ĐƠN LOCKET GOLD CỦA BẠN ĐÃ ĐƯỢC DUYỆT THÀNH CÔNG! 💛\n\n` +
-        `🔗 Link cấu hình (Model / Config):\n👉 ${modelUrl}\n` +
-        `(📌 Bạn chỉ cần bấm SAO CHÉP link cấu hình ở trên, không cần tải về máy nhé!)\n\n` +
-        `🎬 Video hướng dẫn chi tiết đã được gửi kèm bên dưới.\n` +
-        `👉 Bạn mở video lên rồi làm theo từng bước là được nhé! Rất nhanh và đơn giản.\n\n` +
-        `✨ Chúc bạn có trải nghiệm tuyệt vời! Nếu gặp khó khăn bước nào, hãy nhắn tin trực tiếp cho Shop để được hỗ trợ nhé!`;
-
-      let dmSent = false;
-      let dmError = "";
-      const hasLocalVideo = videoPath && existsSync(videoPath);
-
-      // Thử gửi kèm file video nếu có sẵn
-      if (hasLocalVideo) {
-        try {
-          await api.sendMessage({
-            msg: customerMsg,
-            attachments: [videoPath],
-          }, targetId, ThreadType.User);
-          dmSent = true;
-        } catch (attErr) {
-          log.warn?.(`[LOCKET GOLD] Gửi kèm file video cho UID ${targetId} thất bại (${attErr.message}), chuyển sang gửi link:`);
-        }
-      }
-
-      // Nếu không có file video cục bộ hoặc gửi file thất bại, gửi tin nhắn kèm link xem online
-      if (!dmSent) {
-        const fullMsg = `${customerMsg}\n\n▶️ Link xem video hướng dẫn online:\n👉 ${videoUrl}`;
-        try {
-          await api.sendMessage(fullMsg, targetId, ThreadType.User);
-          dmSent = true;
-        } catch (err) {
-          dmError = err.message;
-          log.error?.(`[LOCKET GOLD] Lỗi gửi DM cho UID ${targetId}:`, err);
-        }
-      }
-
-      if (dmSent) {
-        await reply(message, `🎉 ĐÃ DUYỆT THÀNH CÔNG ĐƠN LOCKET GOLD!\n👤 Khách hàng UID: ${targetId}\n📩 Bot đã tự động gửi video và link cấu hình (hướng dẫn khách sao chép link) qua tin nhắn riêng (DM) cho khách.`);
-      } else {
-        await reply(message, `⚠️ ĐÃ DUYỆT ĐƠN CHO KHÁCH HÀNG: ${targetId}\n❌ TUY NHIÊN KHÔNG THỂ GỬI TIN NHẮN RIÊNG (DM) CHO KHÁCH:\nLý do: ${dmError}\n👉 Khách hàng có thể đang chặn tin nhắn từ người lạ. Vui lòng kết bạn hoặc gửi thủ công cho khách nhé!`);
-      }
-      return true;
-    }
-
-    if (["setmodel", "capnhatmodel"].includes(command)) {
-      if (!isOperator && !state?.isUserAllowed?.(senderId)) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền cập nhật link cấu hình.");
-        return true;
-      }
-      let newLink = text.replace(/^\/(?:setmodel|capnhatmodel)\s*/i, "").trim();
-      if (!newLink && message.data) {
-        if (typeof message.data.href === "string") newLink = message.data.href;
-        else if (typeof message.data.url === "string") newLink = message.data.url;
-        else if (typeof message.data.fileUrl === "string") newLink = message.data.fileUrl;
-      }
-
-      if (!newLink) {
-        await reply(message, `💡 Cú pháp: /setmodel <Link cấu hình>\nVí dụ: /setmodel https://example.com/10in1.conf\n👉 Hoặc gõ: /setmodel default để dùng link cấu hình mặc định (${state.getModelUrl()}).`);
-        return true;
-      }
-
-      if (newLink.toLowerCase() === "default" || newLink.toLowerCase() === "reset") {
-        state.setModelUrl("https://zalo-link-guard-1.onrender.com/download/model");
-        await state.flush();
-        await reply(message, "🔄 ĐÃ ĐẶT LẠI LINK CẤU HÌNH VỀ MẶC ĐỊNH HỆ THỐNG:\n👉 https://zalo-link-guard-1.onrender.com/download/model");
-        return true;
-      }
-
-      state.setModelUrl(newLink);
-      await state.flush();
-      await reply(message, `✅ ĐÃ CẬP NHẬT LINK CẤU HÌNH THÀNH CÔNG!\n👉 Link cấu hình mới: ${newLink}\n\nKhi bạn duyệt đơn bằng lệnh /duyetlocket, bot sẽ tự động gửi link này kèm video và hướng dẫn khách bấm sao chép link.`);
-      return true;
-    }
-
-    if (command === "xemmodel") {
-      if (!isOperator && !state?.isUserAllowed?.(senderId)) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền xem thông tin cấu hình.");
-        return true;
-      }
-      const modelUrl = state.getModelUrl ? state.getModelUrl() : "https://zalo-link-guard-1.onrender.com/download/model";
-      await reply(message, `🔗 THÔNG TIN LINK CẤU HÌNH LOCKET GOLD:\n- Link cấu hình gửi cho khách sao chép: ${modelUrl}\n\n👉 Dùng /setmodel <link> để cập nhật link cấu hình mới.`);
-      return true;
-    }
-
-    if (["setvideo", "capnhatvideo"].includes(command)) {
-      if (!isOperator && !state?.isUserAllowed?.(senderId)) {
+    if (command === "upvideo") {
+      if (!isOperator) {
         await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền cập nhật video.");
         return true;
       }
-      const newLink = text.replace(/^\/(?:setvideo|capnhatvideo)\s*/i, "").trim();
-      if (!newLink) {
-        await reply(message, `💡 Cú pháp: /setvideo <Link xem video online>\nVí dụ: /setvideo https://youtu.be/...\n👉 Hoặc gõ: /setvideo default để dùng link video mặc định.`);
+      const arg = text.replace(/^\/upvideo\s*/i, "").trim();
+      if (/^(?:default|reset)$/i.test(arg)) {
+        const resetResult = state?.resetVideo?.();
+        await state?.flush?.();
+        const fallbackUrl = resetResult?.videoUrl || `${getPublicBaseUrl()}/download/video`;
+        await reply(message, `🔄 ĐÃ ĐẶT LẠI VIDEO VỀ MẶC ĐỊNH HỆ THỐNG:\n👉 ${fallbackUrl}`);
         return true;
       }
-      if (newLink.toLowerCase() === "default" || newLink.toLowerCase() === "reset") {
-        state.setVideoUrl("https://zalo-link-guard-1.onrender.com/download/video");
-        await state.flush();
-        await reply(message, "🔄 ĐÃ ĐẶT LẠI LINK VIDEO VỀ MẶC ĐỊNH:\n👉 https://zalo-link-guard-1.onrender.com/download/video");
-        return true;
-      }
-      state.setVideoUrl(newLink);
-      await state.flush();
-      await reply(message, `✅ ĐÃ CẬP NHẬT LINK VIDEO HƯỚNG DẪN THÀNH CÔNG!\n👉 Link video mới: ${newLink}`);
-      return true;
-    }
 
-    if (command === "xemvideo") {
-      if (!isOperator && !state?.isUserAllowed?.(senderId)) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền xem thông tin video.");
+      const videoDetails = !arg ? extractVideoDetailsFromMessage(message) : null;
+      if (arg && !/^https?:\/\/\S+$/i.test(arg)) {
+        await reply(message, "❌ Link video không hợp lệ. Vui lòng nhập URL bắt đầu bằng http:// hoặc https:// (ví dụ: `/upvideo https://example.com/video.mp4`).");
         return true;
       }
-      const videoUrl = state.getVideoUrl ? state.getVideoUrl() : "https://zalo-link-guard-1.onrender.com/download/video";
-      const videoPath = state.getVideoPath ? state.getVideoPath() : "";
-      const exists = videoPath && existsSync(videoPath);
-      await reply(message, `🎬 THÔNG TIN VIDEO HƯỚNG DẪN LOCKET GOLD:\n- Link video online: ${videoUrl}\n- File video trên máy chủ: ${videoPath} (${exists ? "✅ Có sẵn" : "❌ Chưa có"})\n\n👉 Dùng /upvideo hoặc /setvideo <link> để cập nhật video mới.`);
-      return true;
-    }
-
-    if (["upvideo", "uploadvideo", "taivideo"].includes(command)) {
-      if (!isOperator && !state?.isUserAllowed?.(senderId)) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền cập nhật video.");
-        return true;
-      }
-      let targetUrl = text.replace(/^\/(?:upvideo|uploadvideo|taivideo)\s*/i, "").trim();
-      if (!targetUrl) {
-        targetUrl = extractMediaUrlFromMessage(message);
-      }
+      const targetUrl = arg || videoDetails?.videoUrl || "";
+      const baseUrl = getPublicBaseUrl();
 
       if (!targetUrl) {
-        await reply(message, `🎬 CÁCH CẬP NHẬT VIDEO HƯỚNG DẪN MỚI CHO BOT:
+        const currentMode = state?.getVideoMode?.() || "file";
+        const currentUrl = state?.getVideoUrl?.() || `${baseUrl}/download/video`;
+        const currentPath = state?.getVideoPath?.(assetsDir) || "";
+        const hasFile = Boolean(currentPath && existsSync(currentPath));
+        await reply(message, `🎬 CÁCH CẬP NHẬT VIDEO HƯỚNG DẪN LOCKET GOLD:
+- Trạng thái hiện tại: chế độ=${currentMode} | file=${hasFile ? "✅ Có sẵn" : "❌ Chưa có"} | link=${currentUrl}
 
-1. Gửi video trực tiếp qua Zalo cho bot kèm chú thích (caption): /upvideo (hoặc reply tin nhắn video rồi gõ /upvideo).
-2. Gõ lệnh kèm link tải: /upvideo <link tải file .mp4>
-3. Mở trang Web Upload trên điện thoại/máy tính:
-👉 https://zalo-link-guard-1.onrender.com/upload
-4. Hoặc gõ /setvideo <link> nếu muốn dùng link xem online (YouTube, TikTok, Drive...).`);
+1. Gửi video trực tiếp qua Zalo cho bot kèm chú thích: /upvideo (hoặc reply tin nhắn video rồi gõ /upvideo).
+2. Gõ lệnh kèm link tải: /upvideo <link tải file .mp4 hoặc link xem online>
+3. Đặt lại mặc định: /upvideo default
+4. Mở trang Web Upload trên điện thoại/máy tính:
+👉 ${baseUrl}/upload`);
         return true;
       }
 
       await reply(message, "⏳ Đang tải và xử lý video mới, vui lòng chờ trong giây lát...");
+      const targetPath = resolveVideoTargetPath();
+      const now = Date.now();
       try {
-        const targetPath = resolve(process.cwd(), "assets", "locket-video.mp4");
         const size = await downloadFileTo(targetUrl, targetPath);
-        state.setVideoPath(targetPath);
-        state.setVideoUrl("https://zalo-link-guard-1.onrender.com/download/video");
-        await state.flush();
-        await reply(message, `🎉 ĐÃ TẢI VÀ CẬP NHẬT VIDEO MỚI THÀNH CÔNG!\n📁 Dung lượng: ${formatBytes(size)}\n👉 Video này sẽ được tự động gửi kèm cho khách khi bạn duyệt đơn qua lệnh /duyetlocket.`);
+        state?.setVideoPath?.(targetPath);
+        state?.setVideoUrl?.(`${baseUrl}/download/video`);
+        state?.setVideoMode?.("file");
+        state?.setVideoMeta?.({
+          source: videoDetails ? "zalo" : "url",
+          size,
+          updatedAt: now,
+          videoUrl: targetUrl,
+          thumbnailUrl: videoDetails?.thumbnailUrl,
+          duration: videoDetails?.duration,
+          width: videoDetails?.width,
+          height: videoDetails?.height,
+        });
+        await state?.flush?.();
+        await reply(message, `🎉 ĐÃ TẢI VÀ CẬP NHẬT VIDEO MỚI THÀNH CÔNG!\n📁 Dung lượng: ${formatBytes(size)}\n👉 Khi có người gõ locket gold, bot sẽ tự động gửi video này.`);
       } catch (err) {
-        // Nếu không tải được direct stream, lưu link online
-        state.setVideoUrl(targetUrl);
-        await state.flush();
+        // Không ghi đè file cũ nếu tải thất bại; chuyển sang chế độ URL
+        state?.setVideoMode?.("url");
+        state?.setVideoUrl?.(targetUrl);
+        state?.setVideoMeta?.({
+          source: "url",
+          size: 0,
+          updatedAt: now,
+          videoUrl: targetUrl,
+          thumbnailUrl: videoDetails?.thumbnailUrl,
+          duration: videoDetails?.duration,
+          width: videoDetails?.width,
+          height: videoDetails?.height,
+        });
+        await state?.flush?.();
         await reply(message, `⚠️ Không thể tải trực tiếp file từ link (${err.message}).\n✅ Bot đã chuyển sang lưu làm link video xem online:\n👉 ${targetUrl}`);
       }
       return true;
     }
 
-    if (["upload", "webup", "trangup"].includes(command)) {
-      if (!isOperator && !state?.isUserAllowed?.(senderId)) {
+    if (command === "upload") {
+      if (!isOperator) {
         await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền truy cập trang tải lên.");
         return true;
       }
-      await reply(message, `🌐 TRANG WEB TẢI LÊN VIDEO & MODEL CẤU HÌNH LOCKET GOLD:
-
-👉 https://zalo-link-guard-1.onrender.com/upload
-
-📱 Sếp chỉ cần mở link trên bằng trình duyệt điện thoại (Safari / Chrome) hoặc máy tính:
-- Chọn video từ Album ảnh để tải lên làm video hướng dẫn mới.
-- Hoặc chọn file cấu hình (.conf / .mobileconfig) để cập nhật model mới.
-- Bot sẽ tự động lưu và gửi cho khách ngay lập tức!`);
+      const token = process.env.UPLOAD_TOKEN;
+      const uploadUrl = token
+        ? `${getPublicBaseUrl()}/upload?token=${encodeURIComponent(token)}`
+        : `${getPublicBaseUrl()}/upload`;
+      await reply(message, `🌐 TRANG WEB TẢI LÊN VIDEO HƯỚNG DẪN LOCKET GOLD:\n\n👉 ${uploadUrl}\n\n📱 Mở link trên bằng trình duyệt điện thoại (Safari / Chrome) hoặc máy tính để tải video .mp4 lên hoặc dán link video online.`);
       return true;
     }
 
-    if (["upmodel", "taimodel"].includes(command)) {
-      if (!isOperator && !state?.isUserAllowed?.(senderId)) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền cập nhật file model.");
-        return true;
-      }
-      let targetUrl = text.replace(/^\/(?:upmodel|taimodel)\s*/i, "").trim();
-      if (!targetUrl) {
-        targetUrl = extractMediaUrlFromMessage(message);
-      }
-      if (!targetUrl) {
-        await reply(message, `📥 CÁCH CẬP NHẬT FILE MODEL / CẤU HÌNH MỚI:
-
-1. Gửi file (.conf, .mobileconfig) qua Zalo cho bot kèm chú thích: /upmodel
-2. Gõ: /upmodel <link tải file cấu hình>
-3. Mở web upload: https://zalo-link-guard-1.onrender.com/upload
-4. Hoặc gõ /setmodel <link> để cập nhật link cấu hình cho khách sao chép.`);
-        return true;
-      }
-      await reply(message, "⏳ Đang tải file model cấu hình mới...");
-      try {
-        const isConf = targetUrl.toLowerCase().includes(".conf");
-        const filename = isConf ? "locket-model.conf" : "locket-model.mobileconfig";
-        const targetPath = resolve(process.cwd(), "assets", filename);
-        const size = await downloadFileTo(targetUrl, targetPath);
-        state.setModelPath(targetPath);
-        state.setModelUrl("https://zalo-link-guard-1.onrender.com/download/model");
-        await state.flush();
-        await reply(message, `🎉 ĐÃ TẢI VÀ CẬP NHẬT FILE MODEL MỚI THÀNH CÔNG!\n📁 File: ${filename} (${formatBytes(size)})\n👉 Link tải hệ thống: https://zalo-link-guard-1.onrender.com/download/model`);
-      } catch (err) {
-        state.setModelUrl(targetUrl);
-        await state.flush();
-        await reply(message, `⚠️ Không thể tải trực tiếp file (${err.message}).\n✅ Bot đã lưu đường link cấu hình để khách sao chép:\n👉 ${targetUrl}`);
-      }
-      return true;
-    }
-
-    if (command === "tuchoilocket") {
-      if (!isOperator && !state?.isUserAllowed?.(senderId)) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền từ chối đơn Locket Gold.");
-        return true;
-      }
-      const targetId = parseUserTarget(message, ["tuchoilocket"]);
-      if (!targetId) {
-        await reply(message, "💡 Cú pháp: /tuchoilocket <UID> hoặc /tuchoilocket @tag\nVí dụ: /tuchoilocket 6314752836073016389");
-        return true;
-      }
-      state.rejectLocketOrder(targetId, senderId);
-      await state.flush();
-      await reply(message, `🗑️ ĐÃ TỪ CHỐI ĐƠN LOCKET GOLD của khách hàng UID: ${targetId}.`);
-      return true;
-    }
-
-    if (["dslocket", "locketlist"].includes(command)) {
-      if (!isOperator && !state?.isUserAllowed?.(senderId)) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền xem danh sách đơn Locket Gold.");
-        return true;
-      }
-      const pending = state.listPendingLocketOrders();
-      if (!pending || !pending.length) {
-        await reply(message, "📋 DANH SÁCH ĐƠN LOCKET GOLD: Hiện tại không có đơn nào đang chờ duyệt.");
-        return true;
-      }
-      const items = pending.map((item, idx) => {
-        const timeStr = new Date(item.updatedAt || item.createdAt).toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh" });
-        return `${idx + 1}. UID: ${item.uid} | Khách: ${item.name || "Khách"} | Gửi lúc: ${timeStr}`;
-      }).join("\n");
-      await reply(message, `📋 DANH SÁCH ĐƠN LOCKET GOLD ĐANG CHỜ DUYỆT (${pending.length}):\n${items}\n\n👉 Duyệt đơn: /duyetlocket <UID>\n👉 Từ chối đơn: /tuchoilocket <UID>`);
-      return true;
-    }
-
-    if (command === "sethuongdan") {
-      if (!isOperator && !state?.isUserAllowed?.(senderId)) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền tùy chỉnh hướng dẫn Locket Gold.");
-        return true;
-      }
-      const newText = text.replace(/^\/sethuongdan\s*/i, "").trim();
-      if (!newText) {
-        await reply(message, "💡 Cú pháp: /sethuongdan <Nội dung hướng dẫn mới>\nVí dụ: /sethuongdan Bước 1: Tải Shadowrocket...");
-        return true;
-      }
-      state.setLocketInstruction(newText);
-      await state.flush();
-      await reply(message, "✅ ĐÃ CẬP NHẬT NỘI DUNG HƯỚNG DẪN LOCKET GOLD THÀNH CÔNG!\nNội dung mới này sẽ được tự động gửi cho khách hàng mỗi khi bạn gõ /duyetlocket.");
-      return true;
-    }
-
-    if (command === "xemhuongdan") {
-      if (!isOperator && !state?.isUserAllowed?.(senderId)) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền xem nội dung hướng dẫn.");
-        return true;
-      }
-      const currentGuide = state.getLocketInstruction();
-      await reply(message, `📖 NỘI DUNG HƯỚNG DẪN LOCKET GOLD HIỆN TẠI:\n\n${currentGuide}`);
-      return true;
-    }
-
-    if (command === "resethuongdan") {
-      if (!isOperator && !state?.isUserAllowed?.(senderId)) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền đặt lại hướng dẫn.");
-        return true;
-      }
-      state.resetLocketInstruction();
-      await state.flush();
-      await reply(message, "🔄 ĐÃ ĐẶT LẠI HƯỚNG DẪN VỀ MẪU CHUẨN MẶC ĐỊNH THÀNH CÔNG!");
-      return true;
-    }
-
-    if (command === "botinfo" || command === "status") {
-      const isGroup = message.type === ThreadType.Group;
+    if (command === "status") {
       const targetGid = String(message.threadId);
       const isPaused = isGroup && Boolean(state?.isGroupDisabled?.(targetGid));
-      const isStrict = isGroup && Boolean(state?.isStrictAdminOnly?.(targetGid));
-      const isOnlyQtv = isGroup && Boolean(config.adminOnly || state?.isAdminOnly?.(targetGid) || isStrict);
-      const allowedCount = state?.getAllowedUsers?.()?.length ?? 0;
-      const mutedCount = isGroup ? (state?.getMutedMembers?.(targetGid)?.length ?? 0) : 0;
       const groupLine = isGroup
-        ? `\n- Bảo vệ nhóm này: ${isPaused ? "⏸️ ĐANG TẮT (/batbot để bật lại)" : "🟢 ĐANG BẬT (/tatbot để tạm tắt)"}\n- Chế độ chỉ QTV: ${isStrict ? "🔒 KHÓA TUYỆT ĐỐI (/khoaqtv)" : isOnlyQtv ? "🔒 BẬT (/chiqtv)" : "🌐 TẮT"}\n- Whitelist người dùng: ${allowedCount} người được cấp quyền\n- Đang bị cấm chat: ${mutedCount} thành viên`
+        ? `\n- Bảo vệ nhóm này: ${isPaused ? "⏸️ ĐANG TẮT (/batbot để bật lại)" : "🟢 ĐANG BẬT (/tatbot để tạm tắt)"}`
         : "";
       const aiProvider = aiService?.getProviderName?.() || "Google Gemini Flash (Miễn phí 100%)";
       const aiStatus = aiService?.isConfigured?.() ? `🟢 ĐÃ KÍCH HOẠT (${aiProvider})` : "⚪ Chưa cấu hình";
-      await reply(message, `🛡️ ZALO LINK GUARD BOT (v2.3.0)\n- Trạng thái tổng: Đang hoạt động${groupLine}\n- Trợ lý AI: ${aiStatus}\n- Nhóm đang quản lý: ${config.groupIds.length} nhóm\n- Lọc link không phép: BẬT\n- Chặn ảnh & Album spam: ${config.blockImages !== false ? "BẬT" : "TẮT"}\n- Tự động kick vi phạm: ${config.autoKick !== false ? `BẬT (${config.maxViolations ?? 3} lần/${config.violationWindowHours ?? 24}h)` : "TẮT"}\n- Chế độ im lặng: ${config.silentModeration ? "BẬT (100% Silent)" : "TẮT"}`);
+      await reply(message, `🛡️ ZALO LINK GUARD BOT (v${version})\n- Trạng thái tổng: Đang hoạt động${groupLine}\n- Trợ lý AI: ${aiStatus}\n- Nhóm đang quản lý: ${config.groupIds.length} nhóm\n- Lọc link không phép: BẬT\n- Chặn ảnh & Album spam: ${config.blockImages !== false ? "BẬT" : "TẮT"}\n- Tự động kick vi phạm: ${config.autoKick !== false ? `BẬT (${config.maxViolations ?? 3} lần/${config.violationWindowHours ?? 24}h)` : "TẮT"}\n- Chế độ im lặng: ${config.silentModeration ? "BẬT (100% Silent)" : "TẮT"}`);
       return true;
     }
 
     if (command === "help") {
       await reply(message, `📖 CÁC LỆNH QUẢN TRỊ VIÊN & TIỆN ÍCH:
-- /locketgold (hoặc locketgold) : Đăng ký nâng cấp Locket Gold và lấy mã UID gửi Shop.
-- /duyetlocket <UID> : Duyệt đơn, tự động gửi video và file model cho khách.
-- /tuchoilocket <UID> : Từ chối đơn Locket Gold của khách.
-- /dslocket : Xem danh sách đơn Locket Gold đang chờ duyệt.
-- /upvideo [link] : Tải lên video mới (gửi video kèm /upvideo hoặc dán link).
-- /upload : Lấy link trang web tải lên video & file model từ điện thoại.
-- /upmodel [link] : Tải lên file cấu hình model mới (.conf, .mobileconfig).
-- /setmodel <link> : Cập nhật link cấu hình để khách sao chép (hoặc /setmodel default).
-- /xemmodel : Xem thông tin link cấu hình hiện tại.
-- /setvideo <link> : Cập nhật link video xem online (YouTube, TikTok...).
-- /xemvideo : Xem thông tin video hiện tại.
-- /mute @tag [thời gian] : Cấm chat thành viên (tự động xóa tin tức thì). Ví dụ: /mute @tên 15m
-- /unmute @tag : Gỡ cấm chat cho thành viên.
-- /dsmute : Xem danh sách thành viên đang bị cấm chat trong nhóm.
-- /khoaqtv [on/off] : Khóa quyền QTV tuyệt đối (kể cả admin/bot khác cũng không dùng được bot).
-- /themuser @tag/<UID> : Cấp quyền cho người dùng/bot được phép dùng bot.
-- /xoauser @tag/<UID> : Thu hồi quyền sử dụng bot.
-- /dsuser : Xem danh sách người dùng được cấp quyền dùng bot.
-- /railink <URL> <mẫu spin> : Bắt đầu chiến dịch rải link an toàn tới các nhóm.
-- /stoprai : Dừng ngay chiến dịch rải link.
-- /trangthairai : Xem tiến độ rải link, số nhóm đã gửi và thời gian chờ.
-- /gioihanrai [số] : Xem hoặc đổi số tin rải tối đa/ngày (mặc định 100 tin).
-- /dsnhom : Xem danh sách các nhóm mục tiêu nhận link.
-- /themtarget <id> : Thêm ID nhóm vào danh sách nhận link (hoặc /xoatarget <id>).
-- /quetnhom : Đồng bộ tất cả nhóm Zalo bạn đã tham gia vào danh sách rải link.
-- /locnhom : Tự kiểm tra và rời khỏi các nhóm bị khóa chat.
-- /khoachat [on/off] : Khóa chat nhóm trên Zalo (Chỉ QTV mới gửi được tin) hoặc /mochat.
-- /chiqtv [on/off] : Bật/tắt chế độ chỉ cho QTV nhắn tin & gọi AI bot.
-- /ai <câu hỏi> : Trò chuyện siêu tốc với Trợ lý AI Google Gemini Flash.
+- locket gold (hoặc /locketgold) : Nhận video hướng dẫn Locket Gold.
+- /upvideo [link | default] : Cập nhật video hướng dẫn mới (gửi video kèm /upvideo, reply video, hoặc dán link).
+- /upload : Lấy link trang web tải lên video từ điện thoại/máy tính.
+- /ai <câu hỏi> : Trò chuyện với Trợ lý AI Google Gemini Flash (hoặc tag @bot).
 - /tatbot / /batbot : Tạm dừng / kích hoạt lại bảo vệ nhóm.
-- /vipham / /tha @tên : Quản lý vi phạm và xóa điểm vi phạm.
-- /status : Xem trạng thái hoạt động của bot.
-- /myid : Xem UID Zalo của bạn.`);
+- /kick @tên : Kick thành viên vi phạm khỏi nhóm.
+- /duyetkick <MA> / /tuchoikick <MA> : Duyệt hoặc từ chối hồ sơ vi phạm.
+- /vipham / /tha @tên : Xem danh sách vi phạm và xóa điểm vi phạm.
+- /status : Xem trạng thái hoạt động của bot.`);
       return true;
     }
 

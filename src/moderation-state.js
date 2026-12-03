@@ -3,37 +3,22 @@ import { resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const LEGACY_RENDER_URL = "https://zalo-link-guard-1.onrender.com";
 
-export const DEFAULT_LOCKET_INSTRUCTION = `💛 HƯỚNG DẪN KÍCH HOẠT LOCKET GOLD (VIP) TRỌN ĐỜI 💛
-(Hỗ trợ thiết bị iPhone / iPad)
+export const DEFAULT_RENDER_URL = "https://zalo-link-guard-netf.onrender.com";
 
-📌 Bạn chỉ cần thực hiện 5 bước đơn giản dưới đây (chỉ làm 1 lần duy nhất):
+export function getPublicBaseUrl(env = process.env) {
+  const raw = typeof env?.RENDER_EXTERNAL_URL === "string" ? env.RENDER_EXTERNAL_URL.trim() : "";
+  return raw ? raw.replace(/\/+$/, "") : DEFAULT_RENDER_URL;
+}
 
-Bước 1: Cài đặt ứng dụng
-- Tải ứng dụng Shadowrocket trên App Store (Nếu máy bạn chưa có, vui lòng nhắn lại cho Shop để lấy ID Apple tải miễn phí).
+function defaultVideoUrl() {
+  return `${getPublicBaseUrl()}/download/video`;
+}
 
-Bước 2: Cài đặt Cấu hình & Tải Chứng chỉ
-- Mở app Shadowrocket ➡️ Vào tab "Cấu hình" (Config).
-- Chọn cấu hình Locket Gold (ví dụ: 10in1.conf).
-- Bấm vào tên cấu hình ➡️ Chọn "Giải mã HTTPS" (HTTPS Decryption).
-- Bật công tắc "Giải mã HTTPS" sang màu xanh.
-- Bấm vào mục "Chứng chỉ" (Certificate) ➡️ Chọn "Cài đặt Chứng chỉ CA vào Hệ thống" (Install CA to System) ➡️ Bấm "Cho phép" (Allow) để tải hồ sơ về máy.
-
-Bước 3: Cài đặt Hồ sơ trên iPhone
-- Mở ứng dụng "Cài đặt" (Settings) của iPhone.
-- Bấm vào mục "Đã tải về hồ sơ" (nằm ngay dưới tên Apple ID của bạn).
-- Bấm "Cài đặt" ở góc trên bên phải ➡️ Nhập mật mã màn hình iPhone (nếu có) ➡️ Xác nhận Cài đặt hoàn tất.
-
-Bước 4: Kích hoạt Tin Cậy Chứng Chỉ (BƯỚC QUAN TRỌNG NHẤT!)
-- Trong "Cài đặt" iPhone ➡️ Vào "Cài đặt chung" (General).
-- Chọn "Giới thiệu" (About) ➡️ Cuộn xuống dưới cùng chọn "Cài đặt tin cậy chứng nhận" (Certificate Trust Settings).
-- Tại mục "Tin cậy hoàn toàn các chứng chỉ gốc", tìm chứng chỉ Shadowrocket ➡️ GẠT CÔNG TẮC SANG MÀU XANH (BẬT) ➡️ Chọn "Tiếp tục".
-
-Bước 5: Kích hoạt VPN & Tận hưởng
-- Mở lại app Shadowrocket ➡️ Ở tab Trang chủ, gạt công tắc "Kết nối" (Connect VPN) sang màu xanh.
-- Mở ứng dụng Locket ➡️ Bạn sẽ thấy biểu tượng Locket Gold xuất hiện với đầy đủ đặc quyền cao cấp (huy hiệu Gold, xem ai xem hồ sơ, phóng to ảnh, đăng ảnh không giới hạn,...).
-
-✨ Chúc bạn có trải nghiệm tuyệt vời với Locket Gold! Nếu gặp khó khăn ở bước nào, hãy nhắn tin trực tiếp cho Shop để được hỗ trợ 1-1 nhé!`;
+function shouldMigrateVideoUrl(url) {
+  return typeof url !== "string" || !url.trim() || url.includes(LEGACY_RENDER_URL);
+}
 
 export class ModerationState {
   constructor(filePath, { now = Date.now, windowHours = 24, initialData, saveHook } = {}) {
@@ -52,38 +37,20 @@ export class ModerationState {
     if (!Array.isArray(this.data.disabledGroups)) {
       this.data.disabledGroups = [];
     }
-    if (!Array.isArray(this.data.adminOnlyGroups)) {
-      this.data.adminOnlyGroups = [];
-    }
-    if (!Array.isArray(this.data.allowedUserIds)) {
-      this.data.allowedUserIds = [];
-    }
-    if (!Array.isArray(this.data.strictAdminOnlyGroups)) {
-      this.data.strictAdminOnlyGroups = [];
-    }
     if (!Array.isArray(this.data.activeGroups)) {
       this.data.activeGroups = [];
     }
-    if (!Array.isArray(this.data.mutedMembers)) {
-      this.data.mutedMembers = [];
-    }
-    if (!Array.isArray(this.data.locketOrders)) {
-      this.data.locketOrders = [];
-    }
-    if (typeof this.data.locketInstruction !== "string") {
-      this.data.locketInstruction = "";
-    }
-    if (typeof this.data.locketModelUrl !== "string") {
-      this.data.locketModelUrl = "https://zalo-link-guard-1.onrender.com/download/model";
-    }
-    if (typeof this.data.locketVideoUrl !== "string") {
-      this.data.locketVideoUrl = "https://zalo-link-guard-1.onrender.com/download/video";
-    }
-    if (typeof this.data.locketModelPath !== "string") {
-      this.data.locketModelPath = "";
-    }
     if (typeof this.data.locketVideoPath !== "string") {
       this.data.locketVideoPath = "";
+    }
+    if (shouldMigrateVideoUrl(this.data.locketVideoUrl)) {
+      this.data.locketVideoUrl = defaultVideoUrl();
+    }
+    if (this.data.locketVideoMode !== "file" && this.data.locketVideoMode !== "url") {
+      this.data.locketVideoMode = "file";
+    }
+    if (this.data.locketVideoMeta === undefined || (this.data.locketVideoMeta !== null && typeof this.data.locketVideoMeta !== "object")) {
+      this.data.locketVideoMeta = null;
     }
   }
 
@@ -104,81 +71,6 @@ export class ModerationState {
     const gid = String(groupId);
     this.data.disabledGroups = this.data.disabledGroups.filter((id) => id !== gid);
     this.save();
-    return true;
-  }
-
-  isAdminOnly(groupId) {
-    return Array.isArray(this.data.adminOnlyGroups) && this.data.adminOnlyGroups.includes(String(groupId));
-  }
-
-  setAdminOnly(groupId, enabled = true) {
-    const gid = String(groupId);
-    if (!Array.isArray(this.data.adminOnlyGroups)) {
-      this.data.adminOnlyGroups = [];
-    }
-    if (enabled) {
-      if (!this.data.adminOnlyGroups.includes(gid)) {
-        this.data.adminOnlyGroups.push(gid);
-        this.save();
-      }
-    } else {
-      this.data.adminOnlyGroups = this.data.adminOnlyGroups.filter((id) => id !== gid);
-      this.save();
-    }
-    return true;
-  }
-
-  getAllowedUsers() {
-    return Array.isArray(this.data.allowedUserIds) ? [...this.data.allowedUserIds] : [];
-  }
-
-  isUserAllowed(userId) {
-    return Array.isArray(this.data.allowedUserIds) && this.data.allowedUserIds.includes(String(userId));
-  }
-
-  addAllowedUser(userId) {
-    const uid = String(userId).trim();
-    if (!uid) return false;
-    if (!Array.isArray(this.data.allowedUserIds)) {
-      this.data.allowedUserIds = [];
-    }
-    if (!this.data.allowedUserIds.includes(uid)) {
-      this.data.allowedUserIds.push(uid);
-      this.save();
-      return true;
-    }
-    return false;
-  }
-
-  removeAllowedUser(userId) {
-    const uid = String(userId).trim();
-    if (!Array.isArray(this.data.allowedUserIds)) return false;
-    if (this.data.allowedUserIds.includes(uid)) {
-      this.data.allowedUserIds = this.data.allowedUserIds.filter((id) => id !== uid);
-      this.save();
-      return true;
-    }
-    return false;
-  }
-
-  isStrictAdminOnly(groupId) {
-    return Array.isArray(this.data.strictAdminOnlyGroups) && this.data.strictAdminOnlyGroups.includes(String(groupId));
-  }
-
-  setStrictAdminOnly(groupId, enabled = true) {
-    const gid = String(groupId);
-    if (!Array.isArray(this.data.strictAdminOnlyGroups)) {
-      this.data.strictAdminOnlyGroups = [];
-    }
-    if (enabled) {
-      if (!this.data.strictAdminOnlyGroups.includes(gid)) {
-        this.data.strictAdminOnlyGroups.push(gid);
-        this.save();
-      }
-    } else {
-      this.data.strictAdminOnlyGroups = this.data.strictAdminOnlyGroups.filter((id) => id !== gid);
-      this.save();
-    }
     return true;
   }
 
@@ -210,66 +102,7 @@ export class ModerationState {
       this.data.activeGroups = this.data.activeGroups.filter((id) => id !== gid);
     }
     this.disableGroup(gid);
-    this.save();
     return true;
-  }
-
-  muteMember({ groupId, userId, mutedBy, durationMs, reason = "" }) {
-    const gid = String(groupId);
-    const uid = String(userId);
-    const now = this.now();
-    const expiresAt = now + durationMs;
-    if (!Array.isArray(this.data.mutedMembers)) {
-      this.data.mutedMembers = [];
-    }
-    this.data.mutedMembers = this.data.mutedMembers.filter((m) => !(m.groupId === gid && m.userId === uid));
-    const entry = {
-      groupId: gid,
-      userId: uid,
-      mutedBy: String(mutedBy),
-      mutedAt: now,
-      expiresAt,
-      reason: String(reason || ""),
-    };
-    this.data.mutedMembers.push(entry);
-    this.save();
-    return entry;
-  }
-
-  unmuteMember(groupId, userId) {
-    const gid = String(groupId);
-    const uid = String(userId);
-    if (!Array.isArray(this.data.mutedMembers)) return false;
-    const beforeCount = this.data.mutedMembers.length;
-    this.data.mutedMembers = this.data.mutedMembers.filter((m) => !(m.groupId === gid && m.userId === uid));
-    const removed = this.data.mutedMembers.length < beforeCount;
-    if (removed) {
-      this.save();
-    }
-    return removed;
-  }
-
-  isMemberMuted(groupId, userId) {
-    const gid = String(groupId);
-    const uid = String(userId);
-    if (!Array.isArray(this.data.mutedMembers)) return false;
-    const now = this.now();
-    const entry = this.data.mutedMembers.find((m) => m.groupId === gid && m.userId === uid);
-    if (!entry) return false;
-    if (entry.expiresAt <= now) {
-      this.data.mutedMembers = this.data.mutedMembers.filter((m) => m !== entry);
-      this.save();
-      return false;
-    }
-    return true;
-  }
-
-  getMutedMembers(groupId) {
-    const gid = String(groupId);
-    if (!Array.isArray(this.data.mutedMembers)) return [];
-    const now = this.now();
-    this.data.mutedMembers = this.data.mutedMembers.filter((m) => m.expiresAt > now);
-    return this.data.mutedMembers.filter((m) => m.groupId === gid);
   }
 
   save() {
@@ -292,20 +125,12 @@ export class ModerationState {
 
   prune() {
     const now = this.now();
-    if (Array.isArray(this.data.mutedMembers)) {
-      this.data.mutedMembers = this.data.mutedMembers.filter((item) => item.expiresAt > now);
-    }
     this.data.incidents = this.data.incidents.filter((item) => item.at > now - this.windowMs);
     for (const item of this.data.cases) {
       if (item.status === "pending" && item.expiresAt <= now) item.status = "expired";
     }
     this.data.cases = this.data.cases.filter((item) => item.status === "pending" || item.createdAt > now - 30 * DAY_MS);
     this.data.manualKicks = this.data.manualKicks.filter((item) => item.at > now - 30 * DAY_MS).slice(-200);
-    if (Array.isArray(this.data.locketOrders)) {
-      this.data.locketOrders = this.data.locketOrders.filter(
-        (item) => item.status === "pending" || (item.updatedAt || item.createdAt) > now - 60 * DAY_MS
-      );
-    }
   }
 
   recordViolation({ groupId, userId, messageId, links, displayName }) {
@@ -439,136 +264,24 @@ export class ModerationState {
     this.save();
   }
 
-  createLocketOrder({ uid, name, threadId, type }) {
-    this.prune();
-    if (!Array.isArray(this.data.locketOrders)) {
-      this.data.locketOrders = [];
-    }
-    const cleanUid = String(uid).trim();
-    const now = this.now();
-    const existing = this.data.locketOrders.find((o) => String(o.uid) === cleanUid);
-    if (existing) {
-      if (name && name !== "Khách hàng") existing.name = name;
-      existing.updatedAt = now;
-      if (threadId) existing.threadId = String(threadId);
-      if (type !== undefined) existing.type = type;
-      this.save();
-      return { order: existing, isNew: false };
-    }
-    const order = {
-      uid: cleanUid,
-      name: name || "Khách hàng",
-      status: "pending",
-      createdAt: now,
-      updatedAt: now,
-      threadId: threadId ? String(threadId) : null,
-      type: type ?? null,
-    };
-    this.data.locketOrders.push(order);
+  setVideoPath(filePath) {
+    this.data.locketVideoPath = String(filePath || "").trim();
     this.save();
-    return { order, isNew: true };
+    return this.data.locketVideoPath;
   }
 
-  getLocketOrder(uid) {
-    this.prune();
-    if (!Array.isArray(this.data.locketOrders)) return null;
-    return this.data.locketOrders.find((o) => String(o.uid) === String(uid).trim()) || null;
-  }
-
-  approveLocketOrder(uid, adminId) {
-    this.prune();
-    if (!Array.isArray(this.data.locketOrders)) {
-      this.data.locketOrders = [];
+  getVideoPath(assetsDir) {
+    const saved = typeof this.data.locketVideoPath === "string" ? this.data.locketVideoPath.trim() : "";
+    if (saved && existsSync(saved)) {
+      return saved;
     }
-    const cleanUid = String(uid).trim();
-    const now = this.now();
-    let order = this.data.locketOrders.find((o) => String(o.uid) === cleanUid);
-    if (!order) {
-      order = {
-        uid: cleanUid,
-        name: "Khách hàng",
-        status: "approved",
-        createdAt: now,
-        updatedAt: now,
-        approvedBy: String(adminId),
-        approvedAt: now,
-      };
-      this.data.locketOrders.push(order);
-    } else {
-      order.status = "approved";
-      order.approvedBy = String(adminId);
-      order.approvedAt = now;
-      order.updatedAt = now;
+    if (process.env.STATE_DIR) {
+      const stateVideo = resolve(process.env.STATE_DIR, "locket-video.mp4");
+      if (existsSync(stateVideo)) return stateVideo;
     }
-    this.save();
-    return order;
-  }
-
-  rejectLocketOrder(uid, adminId) {
-    this.prune();
-    if (!Array.isArray(this.data.locketOrders)) {
-      this.data.locketOrders = [];
-    }
-    const cleanUid = String(uid).trim();
-    const now = this.now();
-    let order = this.data.locketOrders.find((o) => String(o.uid) === cleanUid);
-    if (!order) {
-      order = {
-        uid: cleanUid,
-        name: "Khách hàng",
-        status: "rejected",
-        createdAt: now,
-        updatedAt: now,
-        rejectedBy: String(adminId),
-        rejectedAt: now,
-      };
-      this.data.locketOrders.push(order);
-    } else {
-      order.status = "rejected";
-      order.rejectedBy = String(adminId);
-      order.rejectedAt = now;
-      order.updatedAt = now;
-    }
-    this.save();
-    return order;
-  }
-
-  listPendingLocketOrders() {
-    this.prune();
-    if (!Array.isArray(this.data.locketOrders)) return [];
-    return this.data.locketOrders
-      .filter((o) => o.status === "pending")
-      .sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
-  }
-
-  setLocketInstruction(text) {
-    this.data.locketInstruction = String(text || "");
-    this.save();
-    return true;
-  }
-
-  getLocketInstruction() {
-    return (this.data.locketInstruction && this.data.locketInstruction.trim())
-      ? this.data.locketInstruction
-      : DEFAULT_LOCKET_INSTRUCTION;
-  }
-
-  resetLocketInstruction() {
-    this.data.locketInstruction = "";
-    this.save();
-    return true;
-  }
-
-  setModelUrl(url) {
-    this.data.locketModelUrl = String(url || "").trim();
-    this.save();
-    return this.data.locketModelUrl;
-  }
-
-  getModelUrl() {
-    return (this.data.locketModelUrl && this.data.locketModelUrl.trim())
-      ? this.data.locketModelUrl.trim()
-      : "https://zalo-link-guard-1.onrender.com/download/model";
+    return assetsDir
+      ? resolve(assetsDir, "locket-video.mp4")
+      : resolve(process.cwd(), "assets", "locket-video.mp4");
   }
 
   setVideoUrl(url) {
@@ -578,32 +291,45 @@ export class ModerationState {
   }
 
   getVideoUrl() {
-    return (this.data.locketVideoUrl && this.data.locketVideoUrl.trim())
-      ? this.data.locketVideoUrl.trim()
-      : "https://zalo-link-guard-1.onrender.com/download/video";
+    if (shouldMigrateVideoUrl(this.data.locketVideoUrl)) {
+      return defaultVideoUrl();
+    }
+    return this.data.locketVideoUrl.trim();
   }
 
-  setModelPath(filePath) {
-    this.data.locketModelPath = String(filePath || "").trim();
+  setVideoMode(mode) {
+    this.data.locketVideoMode = mode === "url" ? "url" : "file";
     this.save();
-    return this.data.locketModelPath;
+    return this.data.locketVideoMode;
   }
 
-  getModelPath() {
-    return (this.data.locketModelPath && this.data.locketModelPath.trim())
-      ? this.data.locketModelPath.trim()
-      : resolve(process.cwd(), "assets", "locket-model.mobileconfig");
+  getVideoMode() {
+    return this.data.locketVideoMode === "url" ? "url" : "file";
   }
 
-  setVideoPath(filePath) {
-    this.data.locketVideoPath = String(filePath || "").trim();
+  setVideoMeta(meta) {
+    this.data.locketVideoMeta = meta && typeof meta === "object" ? { ...meta } : null;
     this.save();
-    return this.data.locketVideoPath;
+    return this.data.locketVideoMeta;
   }
 
-  getVideoPath() {
-    return (this.data.locketVideoPath && this.data.locketVideoPath.trim())
-      ? this.data.locketVideoPath.trim()
-      : resolve(process.cwd(), "assets", "locket-video.mp4");
+  getVideoMeta() {
+    return this.data.locketVideoMeta && typeof this.data.locketVideoMeta === "object"
+      ? this.data.locketVideoMeta
+      : null;
+  }
+
+  resetVideo() {
+    this.data.locketVideoPath = "";
+    this.data.locketVideoUrl = defaultVideoUrl();
+    this.data.locketVideoMode = "file";
+    this.data.locketVideoMeta = null;
+    this.save();
+    return {
+      videoPath: "",
+      videoUrl: this.data.locketVideoUrl,
+      videoMode: "file",
+      videoMeta: null,
+    };
   }
 }
