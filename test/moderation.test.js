@@ -12,6 +12,7 @@ import {
 } from "../src/moderation.js";
 import { checkMessage } from "../src/policy.js";
 import { AIService } from "../src/ai-service.js";
+import { createRideLearner, redactPhones } from "../src/ride-learner.js";
 
 const GROUP = "700001";
 const BOT = "900001";
@@ -53,6 +54,7 @@ function fixture(t, overrides = {}) {
     config: { ...config, ...overrides },
     state,
     aiService: overrides.aiService,
+    rideLearner: overrides.rideLearner ?? null,
     assetsDir,
     log: logger,
   });
@@ -482,19 +484,19 @@ test("direct message (DM) to bot only calls AI for authorized users", async (t) 
   assert.equal(sent.at(-1).text, "DM AI: Xin chào bot");
 });
 
-test("getCommandText handles isSelf safely for slash commands, locket gold, and object captions", () => {
+test("getCommandText handles isSelf safely for slash commands and ignores locket gold prose", () => {
   // Plain prose with isSelf=true must be ignored to avoid self-loops
   assert.equal(getCommandText({ isSelf: true, data: { content: "Xin chào mọi người" } }), "");
-  assert.equal(getCommandText({ isSelf: true, data: { content: "locket gold" } }), "locket gold");
-  assert.equal(getCommandText({ isSelf: true, data: { content: "locketgold" } }), "locketgold");
-  assert.equal(getCommandText({ isSelf: true, data: { content: "/upvideo" } }), "/upvideo");
+  assert.equal(getCommandText({ isSelf: true, data: { content: "locket gold" } }), "");
+  assert.equal(getCommandText({ isSelf: true, data: { content: "locketgold" } }), "");
+  assert.equal(getCommandText({ isSelf: true, data: { content: "/tutap" } }), "/tutap");
   assert.equal(
-    getCommandText({ isSelf: true, data: { content: { description: "/upvideo", href: "https://cdn.example/v.mp4" } } }),
-    "/upvideo",
+    getCommandText({ isSelf: true, data: { content: { description: "/hoctu off", href: "https://cdn.example/v.mp4" } } }),
+    "/hoctu off",
   );
   assert.equal(
-    getCommandText({ isSelf: true, data: { content: JSON.stringify({ caption: "locket gold" }) } }),
-    "locket gold",
+    getCommandText({ isSelf: true, data: { content: JSON.stringify({ caption: "/status" }) } }),
+    "/status",
   );
 });
 
@@ -523,151 +525,61 @@ test("extractVideoDetailsFromMessage scans message.data and quote.attach skippin
   });
 });
 
-test("locket gold triggers send video file and fall back to sendVideo or URL", async (t) => {
-  const { api, state, sent, sentVideos, moderation, directory } = fixture(t, {
-    trustedUserIds: [OWNER],
-  });
-
-  // 1. When local video file exists and mode is "file", sends attachment
-  const localVideo = join(directory, "sample.mp4");
-  writeFileSync(localVideo, "fake-mp4-bytes");
-  state.setVideoPath(localVideo);
-
-  await moderation.handleCommand({
-    type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: MEMBER, content: "locket gold" },
-  });
-  assert.equal(sent.at(-1).text.attachments[0], localVideo);
-
-  // 2. Also works with /locketgold, /locket, and isSelf=true
-  await moderation.handleCommand({
-    type: 0, isSelf: true, threadId: OWNER,
-    data: { uidFrom: BOT, content: "/locket" },
-  });
-  assert.equal(sent.at(-1).text.attachments[0], localVideo);
-
-  // 3. Fallback to api.sendVideo when attachment send fails and meta.source === "zalo" with valid videoUrl
-  state.setVideoMeta({
-    source: "zalo",
-    size: 0,
-    updatedAt: 123,
-    videoUrl: "https://cdn.example/guide.mp4",
-    thumbnailUrl: "https://cdn.example/thumb.jpg",
-    duration: 15,
-    width: 720,
-    height: 1280,
-  });
-  const origSendMessage = api.sendMessage;
-  api.sendMessage = async (payload, id, type) => {
-    if (typeof payload === "object" && payload.attachments) {
-      throw new Error("attachment upload failed");
-    }
-    return origSendMessage(payload, id, type);
-  };
-
-  await moderation.handleCommand({
-    type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: MEMBER, content: "/locketgold" },
-  });
-  assert.equal(sentVideos.at(-1).payload.videoUrl, "https://cdn.example/guide.mp4");
-  assert.equal(sentVideos.at(-1).payload.thumbnailUrl, "https://cdn.example/thumb.jpg");
-
-  // 4. Final fallback to text URL when sendVideo also fails
-  api.sendVideo = async () => { throw new Error("sendVideo unsupported"); };
-  state.setVideoMode("url");
-  state.setVideoUrl("https://cdn.example/fallback-link");
-  await moderation.handleCommand({
-    type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: MEMBER, content: "locketgold" },
-  });
-  assert.match(sent.at(-1).text, /https:\/\/cdn\.example\/fallback-link/);
+test("locket gold commands and triggers are removed", async (t) => {
+  const { sent, sentVideos, moderation } = fixture(t, { trustedUserIds: [OWNER] });
+  for (const cmd of ["locket gold", "locketgold", "/locketgold", "/locket", "/upvideo", "/upload"]) {
+    const handled = await moderation.handleCommand({
+      type: 1, isSelf: false, threadId: GROUP,
+      data: { uidFrom: OWNER, content: cmd },
+    });
+    assert.equal(handled, false);
+  }
+  assert.equal(sent.length, 0);
+  assert.equal(sentVideos.length, 0);
 });
 
-test("/upvideo and /upload flows: auth, attachment/quote download, HTML fallback, and default reset", async (t) => {
-  const { state, sent, moderation, assetsDir } = fixture(t, {
-    trustedUserIds: [OWNER],
+test("passive ride-slang learner redacts phones and supports /hoctu, /tutap, /xoahoc", async (t) => {
+  const tmpData = mkdtempSync(join(tmpdir(), "zalo-ride-learn-"));
+  t.after(() => rmSync(tmpData, { recursive: true, force: true }));
+  const rideLearner = createRideLearner({ dataDir: tmpData });
+  const { sent, moderation } = fixture(t, { trustedUserIds: [OWNER], rideLearner });
+
+  // Redacts Vietnamese phone numbers
+  assert.equal(redactPhones("15h bxe sbnb lh 0912345678"), "15h bxe sbnb lh 091xxxxxxx");
+
+  // Passive observation ignores non-command ride message (returns false, sends no reply)
+  const handled = await moderation.handleCommand({
+    type: 1, isSelf: false, threadId: GROUP,
+    data: { uidFrom: MEMBER, content: "15h bxe 500k tt voi -> sbnb 0987 654 321" },
   });
+  assert.equal(handled, false);
+  assert.equal(sent.length, 0);
+  assert.equal(rideLearner.stats().totalSamples, 1);
+  assert.equal(rideLearner.stats().top.some((x) => x.word === "sbnb"), true);
+  assert.equal(rideLearner.stats().top[0].example.includes("0987 654 321"), false);
 
-  // 1. Non-operator blocked
-  await moderation.handleCommand(approval("/upload", MEMBER));
+  // Non-operator cannot toggle /hoctu
+  await moderation.handleCommand(approval("/hoctu off", MEMBER));
   assert.match(sent.at(-1).text, /Chỉ Chủ sở hữu bot/);
-  await moderation.handleCommand(approval("/upvideo", MEMBER));
-  assert.match(sent.at(-1).text, /Chỉ Chủ sở hữu bot/);
+  assert.equal(rideLearner.isEnabled(), true);
 
-  // 2. /upload returns public upload URL
-  await moderation.handleCommand(approval("/upload", OWNER));
-  assert.match(sent.at(-1).text, new RegExp(`${DEFAULT_RENDER_URL.replace(/\./g, "\\.")}/upload`));
-
-  // 3. /upvideo without args shows status & guide
-  await moderation.handleCommand(approval("/upvideo", OWNER));
-  assert.match(sent.at(-1).text, /CÁCH CẬP NHẬT VIDEO HƯỚNG DẪN LOCKET GOLD/);
-  assert.match(sent.at(-1).text, /\/upload/);
-
-  // 4. /upvideo via quote.attach with isSelf=true downloads mp4 into isolated assetsDir
-  const origFetch = globalThis.fetch;
-  t.after(() => { globalThis.fetch = origFetch; });
-
-  globalThis.fetch = async () => ({
-    ok: true,
-    status: 200,
-    headers: { get: () => "video/mp4" },
-    body: new ReadableStream({
-      start(controller) {
-        controller.enqueue(Buffer.from("VALID_MP4_DATA"));
-        controller.close();
-      },
-    }),
-  });
-
+  // Operator toggles off & stops learning
+  await moderation.handleCommand(approval("/hoctu off", OWNER));
+  assert.equal(rideLearner.isEnabled(), false);
   await moderation.handleCommand({
-    type: 1,
-    isSelf: true,
-    threadId: GROUP,
-    data: {
-      uidFrom: BOT,
-      content: { description: "/upvideo" },
-      quote: {
-        attach: JSON.stringify({
-          thumbUrl: "https://cdn.example/thumb.jpg",
-          videoUrl: "https://cdn.example/new-guide.mp4",
-          duration: 30,
-        }),
-      },
-    },
+    type: 1, isSelf: false, threadId: GROUP,
+    data: { uidFrom: MEMBER, content: "16h bxe 400k hanoi -> nb" },
   });
+  assert.equal(rideLearner.stats().totalSamples, 1);
 
-  const expectedVideoPath = join(assetsDir, "locket-video.mp4");
-  assert.equal(existsSync(expectedVideoPath), true);
-  assert.equal(readFileSync(expectedVideoPath, "utf8"), "VALID_MP4_DATA");
-  assert.equal(state.getVideoMode(), "file");
-  assert.equal(state.getVideoPath(assetsDir), expectedVideoPath);
-  assert.match(sent.at(-1).text, /ĐÃ TẢI VÀ CẬP NHẬT VIDEO MỚI THÀNH CÔNG/);
+  // Admin can view /tutap report
+  await moderation.handleCommand(approval("/tutap", ADMIN));
+  assert.match(sent.at(-1).text, /sbnb/i);
 
-  // 5. /upvideo with HTML URL fails download, preserves existing file, switches to url mode
-  globalThis.fetch = async () => ({
-    ok: true,
-    status: 200,
-    headers: { get: () => "text/html; charset=utf-8" },
-    body: new ReadableStream({
-      start(controller) {
-        controller.enqueue(Buffer.from("<!DOCTYPE html><html></html>"));
-        controller.close();
-      },
-    }),
-  });
-
-  await moderation.handleCommand(approval("/upvideo https://youtube.com/watch?v=123", OWNER));
-  assert.equal(readFileSync(expectedVideoPath, "utf8"), "VALID_MP4_DATA"); // Not overwritten!
-  assert.equal(state.getVideoMode(), "url");
-  assert.equal(state.getVideoUrl(), "https://youtube.com/watch?v=123");
-  assert.match(sent.at(-1).text, /Bot đã chuyển sang lưu làm link video xem online/);
-
-  // 6. /upvideo default resets video state
-  await moderation.handleCommand(approval("/upvideo default", OWNER));
-  assert.equal(state.getVideoMode(), "file");
-  assert.equal(state.getVideoUrl(), `${DEFAULT_RENDER_URL}/download/video`);
-  assert.equal(state.getVideoMeta(), null);
-  assert.match(sent.at(-1).text, /ĐÃ ĐẶT LẠI VIDEO VỀ MẶC ĐỊNH/);
+  // Operator resets learned data with /xoahoc
+  await moderation.handleCommand(approval("/xoahoc", OWNER));
+  assert.equal(rideLearner.stats().totalSamples, 0);
+  assert.equal(rideLearner.stats().uniqueTokens, 0);
 });
 
 test("inactive stranger group is completely ignored until owner activates it via /batbot", async (t) => {
@@ -715,36 +627,6 @@ test("inactive stranger group is completely ignored until owner activates it via
   assert.equal(sent.at(-1).text, "AI: chào bạn");
 });
 
-test("/upvideo rejects invalid non-URL argument without overwriting video state", async (t) => {
-  const { state, sent, moderation } = fixture(t, { trustedUserIds: [OWNER] });
-  state.setVideoMode("url");
-  state.setVideoUrl("https://cdn.example/keep-me.mp4");
-
-  await moderation.handleCommand(approval("/upvideo abc", OWNER));
-  assert.match(sent.at(-1).text, /Link video không hợp lệ/);
-  assert.equal(state.getVideoMode(), "url");
-  assert.equal(state.getVideoUrl(), "https://cdn.example/keep-me.mp4");
-});
-
-test("sendLocketVideo with videoMode=url and source=url never calls api.sendVideo", async (t) => {
-  const { state, sent, sentVideos, moderation } = fixture(t, { trustedUserIds: [OWNER] });
-  state.setVideoMode("url");
-  state.setVideoUrl("https://youtube.com/watch?v=dQw4w9WgXcQ");
-  state.setVideoMeta({
-    source: "url",
-    size: 0,
-    updatedAt: 456,
-    videoUrl: "https://youtube.com/watch?v=dQw4w9WgXcQ",
-  });
-
-  await moderation.handleCommand({
-    type: 1, isSelf: false, threadId: GROUP,
-    data: { uidFrom: MEMBER, content: "locket gold" },
-  });
-  assert.equal(sentVideos.length, 0);
-  assert.match(sent.at(-1).text, /https:\/\/youtube\.com\/watch\?v=dQw4w9WgXcQ/);
-});
-
 test("extractVideoDetailsFromMessage supports object params and nested content.params", () => {
   const detailsFromObjParams = extractVideoDetailsFromMessage({
     data: {
@@ -779,18 +661,7 @@ test("extractVideoDetailsFromMessage supports object params and nested content.p
   });
 });
 
-test("/upload appends UPLOAD_TOKEN query param when configured", async (t) => {
-  const origToken = process.env.UPLOAD_TOKEN;
-  process.env.UPLOAD_TOKEN = "secret-token-123";
-  t.after(() => {
-    if (origToken === undefined) delete process.env.UPLOAD_TOKEN;
-    else process.env.UPLOAD_TOKEN = origToken;
-  });
 
-  const { sent, moderation } = fixture(t, { trustedUserIds: [OWNER] });
-  await moderation.handleCommand(approval("/upload", OWNER));
-  assert.match(sent.at(-1).text, /\?token=secret-token-123/);
-});
 
 
 

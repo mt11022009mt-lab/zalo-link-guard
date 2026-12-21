@@ -7,6 +7,7 @@ import { Zalo, ThreadType } from "zca-js";
 import { checkMessage, extractMessageLinks, isImageMessage } from "./policy.js";
 import { createModerationState } from "./state-store.js";
 import { createModeration } from "./moderation.js";
+import { createRideLearner } from "./ride-learner.js";
 import { getPublicBaseUrl } from "./moderation-state.js";
 import { createHistorySweep } from "./history-sweep.js";
 import { loginWithSession } from "./session.js";
@@ -166,6 +167,11 @@ const server = createServer(async (req, res) => {
     }
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     return res.end("File video chưa được tải lên máy chủ.");
+  }
+
+  if (pathname === "/api/slang") {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    return res.end(JSON.stringify(rideLearner.stats(), null, 2));
   }
 
   if (pathname === "/api/info") {
@@ -714,7 +720,8 @@ console.log(`[TRỢ LÝ AI] Động cơ AI: ${aiService.getProviderName()} (Sẵ
 const dmAllowed = Array.isArray(config.aiDmUserIds) && config.aiDmUserIds.length > 0 ? config.aiDmUserIds : (config.trustedUserIds || []);
 console.log(`[TRỢ LÝ AI] Nhắn tin riêng (DM): Chỉ mở quyền cho ${dmAllowed.length} tài khoản điều hành.`);
 
-const moderation = createModeration({ api, config, state, aiService });
+const rideLearner = createRideLearner();
+const moderation = createModeration({ api, config, state, aiService, rideLearner });
 
 const broadcastStatePath = process.env.STATE_DIR
   ? resolve(process.env.STATE_DIR, "broadcast-state.json")
@@ -756,7 +763,7 @@ async function processMessage(message, { source = "live" } = {}) {
   if (message.type !== ThreadType.Group) return;
   if (state?.isGroupDisabled?.(String(message.threadId))) return;
   if (source === "history" && typeof message.data?.content === "string" &&
-      /^\s*\/(?:kick|duyetkick|tuchoikick|vipham|tha|tatbot|batbot|status|help|ai|upvideo|upload|railink|stoprai|trangthairai|dsnhom|danhsachnhom|themtarget|xoatarget|joinnhom|quetnhom|quetlink|locnhom|donnhom|gioihanrai|limitrai|setlimit)(?:\s|$)/i.test(message.data.content)) return;
+      /^\s*\/(?:kick|duyetkick|tuchoikick|vipham|tha|tatbot|batbot|status|help|ai|hoctu|tutap|slang|xoahoc|railink|stoprai|trangthairai|dsnhom|danhsachnhom|themtarget|xoatarget|joinnhom|quetnhom|quetlink|locnhom|donnhom|gioihanrai|limitrai|setlimit)(?:\s|$)/i.test(message.data.content)) return;
   const messageKey = message.data?.msgId && `${message.threadId}:${message.data.msgId}`;
   if (messageKey && (seenMessages.has(messageKey) || messagesInFlight.has(messageKey))) return;
 

@@ -18,22 +18,17 @@ const VIDEO_URL_KEYS = [
 const THUMB_URL_KEYS = ["thumbnailUrl", "thumbUrl", "thumb_url", "thumb"];
 const IMAGE_EXT_RE = /\.(?:jpg|jpeg|png|webp|gif)(?:[?#].*)?$/i;
 
-function isLocketPhrase(val) {
-  return /^(?:locket\s*gold|locketgold)$/i.test(val);
-}
-
-function isCommandTrigger(val, allowLocketPhrase = false) {
+function isCommandTrigger(val) {
   if (typeof val !== "string") return false;
   const trimmed = val.trim();
-  if (!trimmed) return false;
-  return trimmed.startsWith("/") || (allowLocketPhrase && isLocketPhrase(trimmed));
+  return Boolean(trimmed) && trimmed.startsWith("/");
 }
 
-function findSlashCommandInObject(obj, allowLocketPhrase = false) {
+function findSlashCommandInObject(obj) {
   if (!obj || typeof obj !== "object") return "";
   for (const key of OBJECT_TEXT_KEYS) {
     const val = obj[key];
-    if (isCommandTrigger(val, allowLocketPhrase)) {
+    if (isCommandTrigger(val)) {
       return val.trim();
     }
   }
@@ -94,7 +89,7 @@ export function getCommandText(message) {
   return typeof data.content === "string" ? data.content.trim() : "";
 }
 
-const COMMAND_RE = /^\/(kick|duyetkick|tuchoikick|vipham|tha|tatbot|batbot|status|help|ai|upvideo|upload)(?:\s|$)/i;
+const COMMAND_RE = /^\/(kick|duyetkick|tuchoikick|vipham|tha|tatbot|batbot|status|help|ai|hoctu|tutap|slang|xoahoc)(?:\s|$)/i;
 
 export function normalizeDownloadUrl(url) {
   if (!url || typeof url !== "string") return url;
@@ -382,7 +377,7 @@ function combineCases(entries) {
   return { msg, mentions };
 }
 
-export function createModeration({ api, config, state, aiService, assetsDir, log = console }) {
+export function createModeration({ api, config, state, aiService, rideLearner = null, assetsDir, log = console }) {
   const ownId = String(api.getOwnId());
   const kicksInFlight = new Set();
   const windowHours = config.violationWindowHours ?? 24;
@@ -497,58 +492,6 @@ export function createModeration({ api, config, state, aiService, assetsDir, log
     return null;
   }
 
-  function resolveVideoTargetPath() {
-    if (process.env.STATE_DIR) {
-      return resolve(process.env.STATE_DIR, "locket-video.mp4");
-    }
-    return resolve(assetsDir || resolve(process.cwd(), "assets"), "locket-video.mp4");
-  }
-
-  async function sendLocketVideo(message) {
-    const videoMode = state?.getVideoMode?.() || "file";
-    const videoPath = state?.getVideoPath?.(assetsDir);
-
-    if (videoMode !== "url" && videoPath && existsSync(videoPath)) {
-      try {
-        await api.sendMessage({
-          msg: "🎬 Video hướng dẫn Locket Gold:",
-          attachments: [videoPath],
-        }, message.threadId, message.type);
-        return true;
-      } catch (err) {
-        log.warn?.("[LOCKET GOLD] Gửi file video thất bại, thử fallback:", err.message);
-      }
-    }
-
-    const meta = state?.getVideoMeta?.();
-    const hasZaloVideoUrl = meta?.source === "zalo"
-      && typeof meta?.videoUrl === "string"
-      && /^https?:\/\/\S+$/i.test(meta.videoUrl.trim());
-    if (hasZaloVideoUrl && typeof api.sendVideo === "function") {
-      try {
-        await api.sendVideo({
-          msg: "🎬 Video hướng dẫn Locket Gold:",
-          videoUrl: meta.videoUrl.trim(),
-          thumbnailUrl: meta.thumbnailUrl || meta.videoUrl.trim(),
-          duration: meta.duration,
-          width: meta.width,
-          height: meta.height,
-        }, message.threadId, message.type);
-        return true;
-      } catch (err) {
-        log.warn?.("[LOCKET GOLD] Gửi api.sendVideo thất bại, chuyển sang gửi link:", err.message);
-      }
-    }
-
-    const videoUrl = state?.getVideoUrl?.() || `${getPublicBaseUrl()}/download/video`;
-    if (videoUrl) {
-      await reply(message, `🎬 Video hướng dẫn Locket Gold:\n👉 ${videoUrl}`);
-    } else {
-      await reply(message, "❌ Hiện chưa có video hướng dẫn Locket Gold.");
-    }
-    return true;
-  }
-
   async function handleCommand(message) {
     const text = getCommandText(message);
     const mentions = message.data?.mentions;
@@ -575,10 +518,10 @@ export function createModeration({ api, config, state, aiService, assetsDir, log
       }
     }
 
-    // 3. Trigger Locket Gold: nhả video hướng dẫn trực tiếp
+    // 3. Học thụ động từ ngữ viết tắt trong nhóm (không trả lời, ẩn SĐT)
     const trimmedText = typeof text === "string" ? text.trim() : "";
-    if (/^\/?(?:locket\s*gold|locketgold)$/i.test(trimmedText) || /^\/locket$/i.test(trimmedText)) {
-      return sendLocketVideo(message);
+    if (isGroup && !message.isSelf && trimmedText && !trimmedText.startsWith("/") && rideLearner) {
+      rideLearner.observe(trimmedText, groupId);
     }
 
     async function canUseAiInGroup(uId) {
@@ -829,94 +772,53 @@ export function createModeration({ api, config, state, aiService, assetsDir, log
       return true;
     }
 
-    if (command === "upvideo") {
+    if (command === "hoctu") {
       if (!isOperator) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền cập nhật video.");
+        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền bật/tắt học từ.");
         return true;
       }
-      const arg = text.replace(/^\/upvideo\s*/i, "").trim();
-      if (/^(?:default|reset)$/i.test(arg)) {
-        const resetResult = state?.resetVideo?.();
-        await state?.flush?.();
-        const fallbackUrl = resetResult?.videoUrl || `${getPublicBaseUrl()}/download/video`;
-        await reply(message, `🔄 ĐÃ ĐẶT LẠI VIDEO VỀ MẶC ĐỊNH HỆ THỐNG:\n👉 ${fallbackUrl}`);
+      if (!rideLearner) {
+        await reply(message, "⚠️ Module học từ viết tắt chưa được kích hoạt.");
         return true;
       }
-
-      const videoDetails = !arg ? extractVideoDetailsFromMessage(message) : null;
-      if (arg && !/^https?:\/\/\S+$/i.test(arg)) {
-        await reply(message, "❌ Link video không hợp lệ. Vui lòng nhập URL bắt đầu bằng http:// hoặc https:// (ví dụ: `/upvideo https://example.com/video.mp4`).");
-        return true;
-      }
-      const targetUrl = arg || videoDetails?.videoUrl || "";
-      const baseUrl = getPublicBaseUrl();
-
-      if (!targetUrl) {
-        const currentMode = state?.getVideoMode?.() || "file";
-        const currentUrl = state?.getVideoUrl?.() || `${baseUrl}/download/video`;
-        const currentPath = state?.getVideoPath?.(assetsDir) || "";
-        const hasFile = Boolean(currentPath && existsSync(currentPath));
-        await reply(message, `🎬 CÁCH CẬP NHẬT VIDEO HƯỚNG DẪN LOCKET GOLD:
-- Trạng thái hiện tại: chế độ=${currentMode} | file=${hasFile ? "✅ Có sẵn" : "❌ Chưa có"} | link=${currentUrl}
-
-1. Gửi video trực tiếp qua Zalo cho bot kèm chú thích: /upvideo (hoặc reply tin nhắn video rồi gõ /upvideo).
-2. Gõ lệnh kèm link tải: /upvideo <link tải file .mp4 hoặc link xem online>
-3. Đặt lại mặc định: /upvideo default
-4. Mở trang Web Upload trên điện thoại/máy tính:
-👉 ${baseUrl}/upload`);
-        return true;
-      }
-
-      await reply(message, "⏳ Đang tải và xử lý video mới, vui lòng chờ trong giây lát...");
-      const targetPath = resolveVideoTargetPath();
-      const now = Date.now();
-      try {
-        const size = await downloadFileTo(targetUrl, targetPath);
-        state?.setVideoPath?.(targetPath);
-        state?.setVideoUrl?.(`${baseUrl}/download/video`);
-        state?.setVideoMode?.("file");
-        state?.setVideoMeta?.({
-          source: videoDetails ? "zalo" : "url",
-          size,
-          updatedAt: now,
-          videoUrl: targetUrl,
-          thumbnailUrl: videoDetails?.thumbnailUrl,
-          duration: videoDetails?.duration,
-          width: videoDetails?.width,
-          height: videoDetails?.height,
-        });
-        await state?.flush?.();
-        await reply(message, `🎉 ĐÃ TẢI VÀ CẬP NHẬT VIDEO MỚI THÀNH CÔNG!\n📁 Dung lượng: ${formatBytes(size)}\n👉 Khi có người gõ locket gold, bot sẽ tự động gửi video này.`);
-      } catch (err) {
-        // Không ghi đè file cũ nếu tải thất bại; chuyển sang chế độ URL
-        state?.setVideoMode?.("url");
-        state?.setVideoUrl?.(targetUrl);
-        state?.setVideoMeta?.({
-          source: "url",
-          size: 0,
-          updatedAt: now,
-          videoUrl: targetUrl,
-          thumbnailUrl: videoDetails?.thumbnailUrl,
-          duration: videoDetails?.duration,
-          width: videoDetails?.width,
-          height: videoDetails?.height,
-        });
-        await state?.flush?.();
-        await reply(message, `⚠️ Không thể tải trực tiếp file từ link (${err.message}).\n✅ Bot đã chuyển sang lưu làm link video xem online:\n👉 ${targetUrl}`);
+      const arg = text.replace(/^\/hoctu\s*/i, "").trim().toLowerCase();
+      if (arg === "on" || arg === "bat") {
+        rideLearner.setEnabled(true);
+        await reply(message, "🟢 ĐÃ BẬT chế độ học thụ động từ ngữ viết tắt trong nhóm (tự ẩn SĐT).");
+      } else if (arg === "off" || arg === "tat") {
+        rideLearner.setEnabled(false);
+        await reply(message, "⏸️ ĐÃ TẮT chế độ học thụ động từ ngữ viết tắt.");
+      } else {
+        const s = rideLearner.stats();
+        await reply(message, `📚 Học từ viết tắt hiện: ${s.enabled ? "🟢 BẬT" : "⏸️ TẮT"} (${s.totalSamples} mẫu, ${s.uniqueTokens} từ).\nDùng: /hoctu on | /hoctu off`);
       }
       return true;
     }
 
-    if (command === "upload") {
-      if (!isOperator) {
-        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền truy cập trang tải lên.");
+    if (command === "tutap" || command === "slang") {
+      if (!isOperator && !(isGroup && await checkIsAdmin(groupId, senderId))) {
+        await reply(message, "⛔ Chỉ QTV hoặc Chủ sở hữu bot mới xem được từ viết tắt đã học.");
         return true;
       }
-      const token = process.env.UPLOAD_TOKEN;
-      const uploadUrl = token
-        ? `${getPublicBaseUrl()}/upload?token=${encodeURIComponent(token)}`
-        : `${getPublicBaseUrl()}/upload`;
-      await reply(message, `🌐 TRANG WEB TẢI LÊN VIDEO HƯỚNG DẪN LOCKET GOLD:\n\n👉 ${uploadUrl}\n\n📱 Mở link trên bằng trình duyệt điện thoại (Safari / Chrome) hoặc máy tính để tải video .mp4 lên hoặc dán link video online.`);
+      if (!rideLearner) {
+        await reply(message, "⚠️ Module học từ viết tắt chưa được kích hoạt.");
+        return true;
+      }
+      await reply(message, rideLearner.formatReport(15));
+      return true;
+    }
+
+    if (command === "xoahoc") {
+      if (!isOperator) {
+        await reply(message, "⛔ Chỉ Chủ sở hữu bot mới có quyền xóa dữ liệu đã học.");
+        return true;
+      }
+      if (!rideLearner) {
+        await reply(message, "⚠️ Module học từ viết tắt chưa được kích hoạt.");
+        return true;
+      }
+      rideLearner.reset();
+      await reply(message, "🧹 Đã xóa toàn bộ mẫu tin & từ viết tắt đã học.");
       return true;
     }
 
@@ -928,15 +830,19 @@ export function createModeration({ api, config, state, aiService, assetsDir, log
         : "";
       const aiProvider = aiService?.getProviderName?.() || "Google Gemini Flash (Miễn phí 100%)";
       const aiStatus = aiService?.isConfigured?.() ? `🟢 ĐÃ KÍCH HOẠT (${aiProvider})` : "⚪ Chưa cấu hình";
-      await reply(message, `🛡️ ZALO LINK GUARD BOT (v${version})\n- Trạng thái tổng: Đang hoạt động${groupLine}\n- Trợ lý AI: ${aiStatus}\n- Nhóm đang quản lý: ${config.groupIds.length} nhóm\n- Lọc link không phép: BẬT\n- Chặn ảnh & Album spam: ${config.blockImages !== false ? "BẬT" : "TẮT"}\n- Tự động kick vi phạm: ${config.autoKick !== false ? `BẬT (${config.maxViolations ?? 3} lần/${config.violationWindowHours ?? 24}h)` : "TẮT"}\n- Chế độ im lặng: ${config.silentModeration ? "BẬT (100% Silent)" : "TẮT"}`);
+      const learnStats = rideLearner?.stats?.();
+      const learnLine = learnStats
+        ? `\n- Học từ viết tắt: ${learnStats.enabled ? "🟢 BẬT" : "⏸️ TẮT"} (${learnStats.totalSamples} mẫu / ${learnStats.uniqueTokens} từ)`
+        : "";
+      await reply(message, `🛡️ ZALO LINK GUARD BOT (v${version})\n- Trạng thái tổng: Đang hoạt động${groupLine}\n- Trợ lý AI: ${aiStatus}${learnLine}\n- Nhóm đang quản lý: ${config.groupIds.length} nhóm\n- Lọc link không phép: BẬT\n- Chặn ảnh & Album spam: ${config.blockImages !== false ? "BẬT" : "TẮT"}\n- Tự động kick vi phạm: ${config.autoKick !== false ? `BẬT (${config.maxViolations ?? 3} lần/${config.violationWindowHours ?? 24}h)` : "TẮT"}\n- Chế độ im lặng: ${config.silentModeration ? "BẬT (100% Silent)" : "TẮT"}`);
       return true;
     }
 
     if (command === "help") {
       await reply(message, `📖 CÁC LỆNH QUẢN TRỊ VIÊN & TIỆN ÍCH:
-- locket gold (hoặc /locketgold) : Nhận video hướng dẫn Locket Gold.
-- /upvideo [link | default] : Cập nhật video hướng dẫn mới (gửi video kèm /upvideo, reply video, hoặc dán link).
-- /upload : Lấy link trang web tải lên video từ điện thoại/máy tính.
+- /hoctu [on | off] : Bật/tắt chế độ học thụ động từ ngữ viết tắt trong nhóm (tự ẩn SĐT).
+- /tutap (hoặc /slang) : Xem top từ viết tắt & mẫu câu bot đã học.
+- /xoahoc : Xóa dữ liệu học từ viết tắt.
 - /ai <câu hỏi> : Trò chuyện với Trợ lý AI Google Gemini Flash (hoặc tag @bot).
 - /tatbot / /batbot : Tạm dừng / kích hoạt lại bảo vệ nhóm.
 - /kick @tên : Kick thành viên vi phạm khỏi nhóm.
